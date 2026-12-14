@@ -163,6 +163,10 @@ impl Typer<'_> {
         Ok((1, columns))
     }
 
+    pub fn check_constraint(&self, expr: &Expr) -> Result<()> {
+        self.boolean_argument(expr, "CHECK")?.check_scalar("CHECK")
+    }
+
     pub fn predicate(&self, e: &Expr) -> Result<TypedExpr> {
         let mut level = self.clone();
         level.expr_context = ExprContext::Scalar;
