@@ -12,7 +12,7 @@ use turso_pg_typing::{Builtins, Catalog, Error, Kind, TypedExpr};
 use crate::catalog::TypingMode;
 use crate::function_resolution::resolve_error;
 use crate::resolve::PgCatalog;
-
+use ast::CallSyntax as Syntax;
 use std::{cell::RefCell, collections::BTreeMap};
 use turso_core::dialect::{
     BoundColumns, StatementTypes, StatementTyping, SubqueryBinder, SubqueryOrigin,
@@ -119,6 +119,7 @@ struct State {
     set_values: std::collections::VecDeque<usize>,
     dml: bool,
     execution_error: Option<turso_core::LimboError>,
+    missing_input: Option<i64>,
 }
 
 impl State {
@@ -401,6 +402,48 @@ impl Statement<'_> {
     fn skip_execution(&self) -> bool {
         self.analysis_only() || self.state.borrow().execution_error.is_some()
     }
+    fn check_order(&self, expr: &ast::Expr) -> Result<()> {
+        if matches!(expr, ast::Expr::Literal(ast::Literal::Keyword(word)) if turso_pg_parser::role_keyword::RoleKeyword::from_word(word).is_some())
+        {
+            return Ok(());
+        }
+        if let ast::Expr::Literal(value) = expr {
+            if !matches!(value,ast::Literal::Numeric(n) if n.parse::<i32>().is_ok() && n!="-2147483648")
+            {
+                return Err(crate::sqlstate_error(
+                    "42601",
+                    "non-integer constant in sort key",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn invalid_compound_order(&self, expr: &ast::Expr) -> Result<()> {
+        let state = match expr {
+            ast::Expr::Id(_) => "42703",
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => "42P01",
+            _ => "0A000",
+        };
+        Err(crate::sqlstate_error(
+            state,
+            "invalid ORDER BY of a set operation",
+            None,
+        ))
+    }
+    fn same_target(&self, left: usize, right: usize) -> bool {
+        let state = self.state.borrow();
+        let targets = &state.queries.last().unwrap().arm.query.targets;
+        targets[left] == targets[right]
+    }
+    fn order_target(&self, index: usize, expr: &ast::Expr) -> Result<()> {
+        let state = self.state.borrow();
+        let q = state.queries.last().unwrap();
+        let result = &q.arm.query;
+        self.typer(&state.bound)
+            .order_target(result.targets[index].clone(), expr)
+            .map_err(analysis_error)
+    }
     fn query_depth(&self) -> usize {
         self.state.borrow().queries.len()
     }
@@ -430,6 +473,22 @@ impl Statement<'_> {
         let name = typer.output_name(expr);
         (name != "?column?").then(|| name.into())
     }
+    fn start_query(&self, compound: bool, insert: bool) {
+        self.state.borrow_mut().queries.push(Query {
+            compound,
+            insert,
+            ..Default::default()
+        });
+    }
+    fn start_arm(&self, select: &ast::OneSelect, order_by: &[ast::SortedColumn]) {
+        let mut state = self.state.borrow_mut();
+        let q = state.queries.last_mut().unwrap();
+        q.left = std::mem::take(&mut q.arm.query);
+        q.arm = Arm::new(select, order_by);
+        q.arm.insert = q.insert && !q.compound;
+        q.arm.output = !q.compound && !q.insert;
+    }
+
     fn expression_columns(&self, expr: &ast::Expr, context: &dyn BoundColumns) -> Result<()> {
         self.read_columns(expr, &mut self.state.borrow_mut().bound, context)
     }
@@ -498,16 +557,257 @@ impl Statement<'_> {
         })
     }
 
+    fn finish_arm(
+        &self,
+        names: Vec<String>,
+        sources: &[(ast::TableInternalId, &str, &str)],
+    ) -> Result<Vec<ast::DialectType>> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            bound,
+            queries,
+            insert,
+            ..
+        } = &mut *state;
+        let q = queries.last_mut().unwrap();
+        let width = q.arm.values;
+        q.arm.query.set_sources(sources);
+        let typer = self.typer(bound);
+        let mut result = typer
+            .finish_arm(std::mem::take(&mut q.arm), names)
+            .map_err(analysis_error)?;
+        let types = result.targets.iter().map(|e| e.ty).collect();
+        if q.insert && !q.compound && width.is_none() {
+            assign_insert_row(&typer, &mut result.targets, insert)?;
+        }
+        q.arm.query = result;
+        Ok(types)
+    }
+    fn combine(&self, op: ast::CompoundOperator) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State { bound, queries, .. } = &mut *state;
+        let q = queries.last_mut().unwrap();
+        self.typer(bound)
+            .combine(&mut q.left, std::mem::take(&mut q.arm.query), op)
+            .map_err(analysis_error)?;
+        q.arm.query = std::mem::take(&mut q.left);
+        Ok(())
+    }
+    fn finish_query(&self) -> Result<Vec<ast::DialectType>> {
+        let mut state = self.state.borrow_mut();
+        let q = state.queries.pop().unwrap();
+        let mut result = q.arm.query;
+        let types = if q.compound {
+            result.targets.iter().map(|e| e.ty).collect()
+        } else {
+            vec![]
+        };
+        if q.insert {
+            let State {
+                bound,
+                returning,
+                insert,
+                ..
+            } = &mut *state;
+            let typer = self.typer(bound);
+            // The set operation supplies one row type. Its arms, including
+            // VALUES, must resolve their own types before assignment.
+            if q.compound {
+                assign_insert_row(&typer, &mut result.targets, insert)?;
+            }
+            returning
+                .query
+                .add_source(&typer, result)
+                .map_err(analysis_error)?;
+        } else {
+            state.completed = result;
+        }
+        // Subqueries can still constrain the parent's type. Only the outer
+        // query can check the parameter vector and reject execution.
+        if state.queries.is_empty() && !state.dml && !self.analysis_only() {
+            let error = state.execution_error.take();
+            drop(state);
+            let signature = self.finish()?;
+            if let Some(error) = error {
+                return Err(error);
+            }
+            self.state.borrow_mut().signature = Some(signature);
+        }
+        Ok(types)
+    }
+
+    fn lower_limit(&self, expr: &mut ast::Expr, offset: bool) {
+        if !self.analysis_only() {
+            turso_pg_parser::translator::PostgreSQLTranslator::lower_limit(expr, offset);
+        }
+    }
+    fn group_names(&self, expr: &ast::Expr) -> bool {
+        matches!(expr,ast::Expr::FunctionCall{schema_expr,..} if matches!(schema_expr.syntax.as_deref(),Some(Syntax::GroupingSet(_))))
+    }
+    fn expanded_fields(&self) -> Vec<(String, ast::DialectType)> {
+        let mut state = self.state.borrow_mut();
+        std::mem::take(&mut state.queries.last_mut().unwrap().arm.fields)
+    }
+    fn values_row(&self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            bound,
+            insert,
+            returning,
+            queries,
+            ..
+        } = &mut *state;
+        // PostgreSQL transforms every expression in a row before assigning
+        // target types. The next row can use parameters resolved by this one.
+        let Some(query) = queries.last_mut() else {
+            return assign_insert_row(&self.typer(bound), &mut returning.query.clauses, insert);
+        };
+        let arm = &mut query.arm;
+        let end = arm.query.targets.len();
+        let width = end - arm.row_start;
+        if arm.row_start != 0 && arm.values != Some(width) {
+            return Err(crate::sqlstate_error("42601", "VALUES width", None));
+        }
+        if arm.insert {
+            assign_insert_row(
+                &self.typer(bound),
+                &mut arm.query.targets[arm.row_start..],
+                insert,
+            )?;
+        }
+        arm.values = Some(width);
+        arm.row_start = end;
+        Ok(())
+    }
+    fn sort_operand<'a>(&self, expr: &'a ast::Expr) -> &'a ast::Expr {
+        self.typer(&self.state.borrow().bound).sort_operand(expr)
+    }
+    fn group_target(&self, index: usize) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State { bound, queries, .. } = &mut *state;
+        self.typer(bound)
+            .group_target(&mut queries.last_mut().unwrap().arm, index)
+            .map_err(analysis_error)
+    }
+    fn recursive(&self, id: ast::TableInternalId, operator: ast::CompoundOperator) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            bound, completed, ..
+        } = &mut *state;
+        let mut union = bound.subqueries.remove(&usize::from(id)).unwrap();
+        self.typer(bound)
+            .combine(&mut union, std::mem::take(completed), operator)
+            .map_err(analysis_error)?;
+        *completed = union;
+        let initial = &bound.tables[&usize::from(id)].1;
+        assert_eq!(initial.columns.len(), completed.targets.len());
+        for (column, result) in initial.columns.iter().zip(&completed.targets) {
+            if column.ty != result.ty {
+                return Err(crate::sqlstate_error(
+                    "42804",
+                    "recursive column type",
+                    None,
+                ));
+            }
+            if column.collation != result.collation {
+                return Err(crate::sqlstate_error(
+                    "42P21",
+                    "recursive column collation",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn subquery(&self, id: ast::TableInternalId, exists: bool) {
+        let mut state = self.state.borrow_mut();
+        let q = std::mem::take(&mut state.completed);
+        // Core can discard the targets of EXISTS. In that case, execution
+        // cannot catch a literal that needs an unavailable input function.
+        if exists && state.missing_input.is_none() {
+            if let Source::Session(catalog) = &self.source {
+                state.missing_input = q.targets.iter().find_map(|t| catalog.missing_input(t));
+            }
+        }
+        state.bound.subqueries.insert(id.into(), q);
+    }
+
+    fn copy_subquery(&self, source: ast::TableInternalId, target: ast::TableInternalId) {
+        let mut state = self.state.borrow_mut();
+        let queries = &mut state.bound.subqueries;
+        let query = queries[&usize::from(source)].clone();
+        queries.insert(target.into(), query);
+    }
+
+    fn record_source(
+        &self,
+        id: ast::TableInternalId,
+        table: &turso_core::schema::Table,
+        recursive: bool,
+    ) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let mut source = std::mem::take(&mut state.completed);
+        let (bound, parent) = state.current_arm();
+        // Core applies the column aliases of a CTE or view to the table.
+        let mut columns: Vec<_> = table
+            .columns()
+            .iter()
+            .zip(&source.targets)
+            .map(|(c, e)| Column {
+                name: c.name.clone(),
+                ty: e.ty,
+                collation: e.collation,
+            })
+            .collect();
+        if recursive {
+            let typer = self.typer(bound);
+            for column in &mut columns {
+                typer.recursive_column(column).map_err(analysis_error)?;
+            }
+        }
+        let relation = Relation {
+            name: table.name().into(),
+            columns,
+            record_fields: std::mem::take(&mut source.record_fields),
+            ..Default::default()
+        };
+        bound.tables.insert(id.into(), (0, relation));
+        if recursive {
+            bound.subqueries.insert(id.into(), source);
+            return Ok(());
+        }
+        parent
+            .query
+            .add_source(&self.typer(bound), source)
+            .map_err(analysis_error)
+    }
+
     fn finish(&self) -> Result<StatementTypes> {
         if let Some(signature) = self.state.borrow_mut().signature.take() {
             return Ok(signature);
         }
         let result = self.analysis().map_err(analysis_error)?;
+        if let Some(oid) = self.state.borrow().missing_input {
+            return Err(crate::error::not_supported(format!(
+                "input of type {}",
+                Builtins.format_type_name(oid)
+            )));
+        }
         Ok(StatementTypes {
             parameters: result.parameters,
             results: result.query.targets.iter().map(|e| e.ty).collect(),
         })
     }
+}
+
+fn assign_insert_row(typer: &Typer<'_>, row: &mut [TypedExpr], columns: &[Column]) -> Result<()> {
+    for (index, value) in row.iter_mut().enumerate() {
+        let col = columns
+            .get(index)
+            .ok_or_else(|| crate::sqlstate_error("42601", "too many INSERT values", None))?;
+        *value = typer.assign(value.clone(), col).map_err(analysis_error)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -927,6 +1227,21 @@ impl<'a> SessionCatalog<'a> {
             path,
             functions,
         })
+    }
+
+    fn missing_input(&self, expr: &TypedExpr) -> Option<i64> {
+        if matches!(expr.kind, Kind::Constant(ast::Literal::String(_))) {
+            let oid = i64::from(expr.ty.id.0);
+            if crate::pg_type::built_in_type(oid).is_none()
+                && crate::pg_type::built_in_array_element(oid).is_none()
+                && crate::catalog::custom_type(self.source.schema(), oid).is_none()
+            {
+                return Some(oid);
+            }
+        }
+        expr.children
+            .iter()
+            .find_map(|child| self.missing_input(child))
     }
 }
 
