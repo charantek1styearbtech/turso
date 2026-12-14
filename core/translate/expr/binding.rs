@@ -378,6 +378,12 @@ pub(super) fn resolve_qualified_on_ref(
         .iter()
         .position(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
     {
+        if table.columns()[col_idx + 1..]
+            .iter()
+            .any(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
+        {
+            crate::bail_parse_error!("ambiguous column name: {}", normalized_id);
+        }
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
             col_idx,
@@ -1053,6 +1059,33 @@ fn bind_operands(
         defer |= matches!(node, Expr::Parameter(_));
         if !typing.analysis_only() && matches!(node, Expr::FunctionCall { .. }) {
             bind_row_arguments(node, binding.tables.as_deref_mut(), scope, resolver)?;
+        }
+        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+            node
+        {
+            if let (Some(ast::Over::Name(name)), Some(query)) =
+                (filter_over.over_clause.as_deref(), scope.query)
+            {
+                let windows = query.windows.borrow();
+                let def = windows.1.iter().rfind(|def| def.name == name.as_str());
+                if let Some((def, bound)) = def.and_then(|d| d.bound.as_ref().map(|b| (d, b))) {
+                    filter_over.over_clause = Some(Box::new(ast::Over::Window(ast::Window {
+                        base: None,
+                        partition_by: bound.partition_by.iter().cloned().map(Box::new).collect(),
+                        order_by: bound
+                            .order_by
+                            .iter()
+                            .map(|(e, order, nulls)| ast::SortedColumn {
+                                expr: Box::new(e.clone()),
+                                order: Some(*order),
+                                nulls: *nulls,
+                            })
+                            .collect(),
+                        frame_clause: def.user_frame_clause.clone(),
+                    })));
+                }
+            }
+            return Ok(WalkControl::Continue);
         }
         if !matches!(
             node,
@@ -1862,6 +1895,7 @@ fn bind_id(
                 "GROUP BY",
                 scope.aliases,
                 referenced_tables,
+                resolver,
             )?;
         }
         // Like SQLite's lookupName. It reports both errors,
