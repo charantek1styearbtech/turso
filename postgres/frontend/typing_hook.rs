@@ -339,6 +339,30 @@ impl Statement<'_> {
         Ok(())
     }
 
+    fn target_column(
+        &self,
+        table: &turso_core::schema::Table,
+        column: &turso_core::schema::Column,
+    ) -> Result<Column> {
+        match &self.source {
+            Source::Session(c) => c.column(table.name(), column),
+            Source::Snapshot { inputs, .. } => {
+                let index = table
+                    .columns()
+                    .iter()
+                    .position(|c| std::ptr::eq(c, column))
+                    .unwrap();
+                inputs
+                    .relations
+                    .iter()
+                    .find(|r| r.name == table.name())
+                    .and_then(|r| r.columns.get(index))
+                    .cloned()
+                    .ok_or_else(|| crate::error::not_supported("missing assignment target"))
+            }
+        }
+    }
+
     fn descriptor(
         &self,
         table: &turso_core::schema::Table,
@@ -643,6 +667,67 @@ impl Statement<'_> {
         let name = typer.output_name(expr);
         (name != "?column?").then(|| name.into())
     }
+    fn insert_columns(
+        &self,
+        table: &turso_core::schema::Table,
+        columns: &[&turso_core::schema::Column],
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut state = self.state.borrow_mut();
+        for c in columns {
+            if !seen.insert(&c.name) {
+                return Err(crate::sqlstate_error(
+                    "42701",
+                    "duplicate INSERT column",
+                    None,
+                ));
+            }
+            state.insert.push(self.target_column(table, c)?);
+        }
+        Ok(())
+    }
+    fn update_column(
+        &self,
+        table: &turso_core::schema::Table,
+        index: usize,
+        duplicate: bool,
+        default: bool,
+    ) -> Result<()> {
+        if duplicate {
+            return Err(crate::sqlstate_error(
+                "42601",
+                "duplicate UPDATE column",
+                None,
+            ));
+        }
+        let mut state = self.state.borrow_mut();
+        let col = self.target_column(table, &table.columns()[index])?;
+        let State {
+            bound,
+            returning,
+            set_values,
+            ..
+        } = &mut *state;
+        let typer = self.typer(bound);
+        let clauses = &mut returning.query.clauses;
+        // DEFAULT has no operands to bind. Its type comes from the target.
+        if default {
+            clauses.push(
+                typer
+                    .assigned(&ast::Expr::Default, &col, false)
+                    .map_err(analysis_error)?,
+            );
+        } else {
+            let idx = set_values
+                .pop_front()
+                .ok_or_else(|| crate::error::not_supported("multi-column assignment"))?;
+            clauses[idx] = typer
+                .assign(clauses[idx].clone(), &col)
+                .map_err(analysis_error)?;
+        }
+        Ok(())
+    }
+
     fn start_query(&self, compound: bool, insert: bool) {
         self.state.borrow_mut().queries.push(Query {
             compound,
