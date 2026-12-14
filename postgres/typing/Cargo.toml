@@ -15,3 +15,7 @@ turso_ast = { workspace = true }
 turso_macros = { workspace = true }
 turso_pg_catalog = { workspace = true }
 turso_pg_parser = { workspace = true }
+
+[dev-dependencies]
+turso_pg = { workspace = true }
+turso_pg_client = { workspace = true }

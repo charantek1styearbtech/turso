@@ -76,21 +76,3 @@ impl LivePg {
         Ok((ids(0), ids(1)))
     }
 }
-
-/// The oids of the row type of the fuzzers' table `ty` and of its array type.
-pub fn row_types_of_table(pg: &LivePg) -> (i64, i64) {
-    let rows = pg
-        .query(
-            "SELECT t.oid, t.typarray FROM pg_class c JOIN pg_type t ON t.oid = c.reltype \
-             WHERE c.oid = 'ty'::regclass",
-        )
-        .expect("the table has a row type");
-    let oid = |index: usize| {
-        rows[0][index]
-            .clone()
-            .unwrap_or_default()
-            .parse()
-            .expect("an oid")
-    };
-    (oid(0), oid(1))
-}

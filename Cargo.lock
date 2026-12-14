@@ -7597,7 +7597,9 @@ version = "0.9.0-pre.10"
 dependencies = [
  "turso_ast",
  "turso_macros",
+ "turso_pg",
  "turso_pg_catalog",
+ "turso_pg_client",
  "turso_pg_parser",
 ]
 
