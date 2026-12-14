@@ -1,4 +1,5 @@
 // PostgreSQL 18.6 parse_expr.c and parse_node.c. See licenses/postgres-license.md.
+use super::calls::Modifiers;
 use super::*;
 use ast::Operator as Op;
 use ast::SqlValue::*;
@@ -115,11 +116,59 @@ impl Typer<'_> {
             }
             Expr::IsNull(e) => self.null_test(e, false),
             Expr::NotNull(e) => self.null_test(e, true),
-            Expr::FunctionCall { schema_expr, args, .. } => self.call(schema_expr.syntax.as_deref(), args),
+            Expr::Case {
+                base,
+                when_then_pairs,
+                else_expr,
+            } => self.case(base.as_deref(), when_then_pairs, else_expr.as_deref()),
+            Expr::FunctionCall {
+                name,
+                distinctness,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                schema_expr,
+            } => self.call_expr(
+                name.as_str(),
+                args,
+                schema_expr,
+                Modifiers {
+                    tail: Some(filter_over),
+                    distinct: distinctness.is_some(),
+                    order: order_by,
+                    within: within_group,
+                    ..Default::default()
+                },
+            ),
+            Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr,
+            } => self.call_expr(
+                name.as_str(),
+                &[],
+                schema_expr,
+                Modifiers {
+                    tail: Some(filter_over),
+                    star: true,
+                    ..Default::default()
+                },
+            ),
             Expr::Array { elements } => self.array(elements, None),
             Expr::Subscript { base, index } => {
                 self.subscript(self.typed(base)?, std::iter::once(index.as_ref()), false, 1)
             }
+            Expr::Like {
+                lhs,
+                rhs,
+                not,
+                op,
+                escape,
+            } => self.like(lhs, rhs, *not, *op, escape.as_deref()),
+            // RAISE has no result. Its enclosing CASE determines the
+            // result type, just as for an untyped NULL arm.
+            Expr::Raise(_, _) => self.constant(&Literal::Null),
             Expr::Default => Err(reject("42601", "DEFAULT outside assignment")),
             _ => Err(Unsupported::Node(expr.into()).into()),
         }
@@ -232,6 +281,68 @@ impl Typer<'_> {
         self.op(symbol, self.typed(l)?, self.typed(r)?)
     }
 
+    fn call_expr(
+        &self,
+        name: &str,
+        args: &[Box<Expr>],
+        schema_expr: &ast::CallBinding,
+        mods: Modifiers<'_>,
+    ) -> Result<TypedExpr> {
+        if let Some(result) = schema_expr.result {
+            return Ok(self
+                .construct("bound call", i64::from(result.id.0), self.list(args)?)?
+                .with_modifier(result.modifier.0));
+        }
+        if let Some(op) = &schema_expr.operator {
+            if let [array, value] = args {
+                if name == "array_contains" {
+                    let quantifier = match op.as_ref() {
+                        "=" => Quantifier::Any,
+                        "<>" => Quantifier::All,
+                        _ => unreachable!("only membership comparisons use array_contains"),
+                    };
+                    return self.operator(
+                        &[op.to_string()],
+                        vec![self.typed(value)?, self.typed(array)?],
+                        Some(quantifier),
+                    );
+                }
+            }
+            return self.operator(&[op.to_string()], self.list(args)?, None);
+        }
+        if schema_expr.catalog_qualified && schema_expr.syntax.is_none() {
+            return self.function_call(&["pg_catalog".into(), name.into()], self.list(args)?, mods);
+        }
+        self.call(name, args, schema_expr.syntax.as_deref(), mods)
+    }
+
+    fn like(
+        &self,
+        lhs: &Expr,
+        rhs: &Expr,
+        not: bool,
+        op: ast::LikeOperator,
+        escape: Option<&Expr>,
+    ) -> Result<TypedExpr> {
+        let left = self.typed(lhs)?;
+        let mut right = self.typed(rhs)?;
+        if let Some(e) = escape {
+            right = self.function_call(
+                &["pg_catalog".into(), "like_escape".into()],
+                vec![right, self.typed(e)?],
+                Modifiers::default(),
+            )?
+        }
+        let name = match (op, not) {
+            (ast::LikeOperator::Like, true) => "!~~",
+            (ast::LikeOperator::Like, false) => "~~",
+            (ast::LikeOperator::Regexp, true) => "!~",
+            (ast::LikeOperator::Regexp, false) => "~",
+            _ => return Err(Unsupported::Node("like").into()),
+        };
+        self.op(name, left, right)
+    }
+
     fn constant(&self, value: &Literal) -> Result<TypedExpr> {
         let oid = match value {
             Literal::Null | Literal::String(_) => UNKNOWNOID,
@@ -258,8 +369,39 @@ impl Typer<'_> {
         items.iter().map(|e| self.typed(e)).collect()
     }
 
-    fn call(&self, syntax: Option<&Syntax>, args: &[Box<Expr>]) -> Result<TypedExpr> {
+    fn call(
+        &self,
+        name: &str,
+        args: &[Box<Expr>],
+        syntax: Option<&Syntax>,
+        mut mods: Modifiers<'_>,
+    ) -> Result<TypedExpr> {
         match syntax {
+            Some(Syntax::SymmetricBetween { .. }) => Err(Unsupported::Call.into()),
+            Some(Syntax::Function { name, variadic }) => {
+                mods.variadic = *variadic;
+                let mut values = vec![];
+                for e in args {
+                    if let Expr::FunctionCall {
+                        schema_expr, args, ..
+                    } = e.as_ref()
+                    {
+                        if let Some(Syntax::NamedArgument(label)) = schema_expr.syntax.as_deref() {
+                            if mods.named.contains(label) {
+                                return Err(reject("42601", "repeated named argument"));
+                            }
+                            mods.named.push(label.clone());
+                            values.push(self.typed(&args[0])?);
+                            continue;
+                        }
+                    }
+                    if !mods.named.is_empty() {
+                        return Err(reject("42601", "positional argument follows named"));
+                    }
+                    values.push(self.typed(e)?);
+                }
+                self.function_call(name, values, mods)
+            }
             Some(Syntax::Operator(names)) => self.operator(names, self.list(args)?, None),
             Some(Syntax::ScalarArray(name, quantifier)) => {
                 self.operator(name, self.list(args)?, Some(*quantifier))
@@ -283,8 +425,125 @@ impl Typer<'_> {
                     .node(Kind::SqlValue(*op), oid, vec![])?
                     .with_modifier((*precision).min(6)))
             }
-            _ => Err(Unsupported::Call.into()),
+            Some(Syntax::Sort(_)) => unreachable!("sort syntax is handled at the ordering clause"),
+            Some(Syntax::NamedArgument(_)) => self.typed(&args[0]),
+            Some(_) => Err(Unsupported::Call.into()),
+            None => match name {
+                "array" => self.array(args, None),
+                "array_element" if args.len() == 2 => {
+                    // Each dimension is one runtime call. PostgreSQL resolves
+                    // all consecutive indexes against one array type.
+                    let mut base = &*args[0];
+                    let mut indices = vec![&*args[1]];
+                    while let Expr::FunctionCall { name, args, .. } = base {
+                        if name.as_str() != "array_element" || args.len() != 2 {
+                            break;
+                        }
+                        indices.push(&args[1]);
+                        base = &args[0];
+                    }
+                    let count = indices.len();
+                    self.subscript(self.typed(base)?, indices.into_iter().rev(), false, count)
+                }
+                "array_slice" if args.len() >= 3 => self.subscript(
+                    self.typed(&args[0])?,
+                    args[1..].iter().map(Box::as_ref),
+                    true,
+                    (args.len() - 1) / 2,
+                ),
+                "coalesce"
+                    if matches!(args, [_, fallback] if matches!(
+                        &**fallback, Expr::FunctionCall { name, args, .. }
+                            if name.as_str() == "array" && args.is_empty()
+                    )) =>
+                {
+                    // ARRAY(SELECT ...) uses an empty array when array_agg
+                    // returns NULL. Its element type is the aggregate's.
+                    let value = self.typed(&args[0])?;
+                    let empty = self
+                        .array_input(&args[1], Some((value.oid(), value.ty.modifier.0)))?
+                        .unwrap();
+                    self.construct("coalesce", value.oid(), vec![value, empty])
+                }
+                "COALESCE" | "coalesce" | "__pg_least" | "__pg_greatest" => {
+                    let items = self.list(args)?;
+                    let (context, kind) = match name {
+                        "__pg_least" => ("LEAST", "least"),
+                        "__pg_greatest" => ("GREATEST", "greatest"),
+                        _ => ("COALESCE", "coalesce"),
+                    };
+                    let common = self.common(&items, context)?;
+                    let items = items
+                        .into_iter()
+                        .map(|v| self.convert_common(v, common, context))
+                        .collect::<Result<Vec<_>>>()?;
+                    if name == "COALESCE" && items.iter().any(TypedExpr::has_set) {
+                        return Err(reject("0A000", "set in coalesce"));
+                    }
+                    self.construct(kind, common, items)
+                }
+                "NULLIF" => {
+                    let op = self.operator(&["=".into()], self.list(args)?, None)?;
+                    if op.oid() != 16 {
+                        return Err(reject("42804", "NULLIF comparison"));
+                    }
+                    let first = op.children[0].ty;
+                    let coll = op.input_collation;
+                    let mut result = self.construct("nullif", i64::from(first.id.0), vec![op])?;
+                    result.ty = first;
+                    if result.collation != 0 {
+                        result.collation = coll;
+                    }
+                    Ok(result)
+                }
+                _ => self.function_call(
+                    &name.split('.').map(String::from).collect::<Vec<_>>(),
+                    self.list(args)?,
+                    mods,
+                ),
+            },
         }
+    }
+    fn case(
+        &self,
+        base: Option<&Expr>,
+        pairs: &[(Box<Expr>, Box<Expr>)],
+        otherwise: Option<&Expr>,
+    ) -> Result<TypedExpr> {
+        let base = base.map(|e| self.output(self.typed(e)?)).transpose()?;
+        let mut conditions = vec![];
+        let mut results = vec![];
+        for (when, then) in pairs {
+            let mut w = self.typed(when)?;
+            if let Some(x) = &base {
+                let mut test = self.node(Kind::CaseTest, x.oid(), vec![])?;
+                test.ty = x.ty;
+                test.collation = x.collation;
+                w = self.op("=", test, w)?
+            }
+            conditions.push(self.boolean(w)?);
+            results.push(self.typed(then)?);
+        }
+        // ELSE is the first input for select_common_type.
+        results.insert(
+            0,
+            match otherwise {
+                Some(e) => self.typed(e)?,
+                None => self.constant(&Literal::Null)?,
+            },
+        );
+        let oid = self.common(&results, "CASE")?;
+        let values = self.convert_list(results, ty(oid), Coercion::Implicit)?;
+        conditions.extend(base);
+        let mut e = self.construct("case", oid, values)?;
+        if e.has_set() || conditions.iter().any(TypedExpr::has_set) {
+            return Err(reject("0A000", "set in CASE"));
+        }
+        e.argument_types
+            .extend(conditions.iter().map(|c| c.ty.id.0));
+        e.children.append(&mut conditions);
+        e.arity = e.children.len();
+        Ok(e)
     }
     pub(super) fn array_input(
         &self,
