@@ -196,6 +196,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// after it, reads the new value. Fails if the trigger has no NEW row that
     /// it can change (an AFTER trigger, or a DELETE trigger), if the table has
     /// no column `column`, or if the column is the rowid or a generated column.
+    #[turso_macros::funnel(
+        id = "new-row-write",
+        bans = ["Insn::SetParam { $$$ }"],
+        scope = ["core/translate/**/*.rs"],
+    )]
     pub(super) fn append_new_row_assignment(
         &mut self,
         column: &ast::Name,
