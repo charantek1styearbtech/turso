@@ -659,6 +659,7 @@ fn prepare_one_select_plan(
                 std::mem::take(&mut head.columns),
                 from,
                 scope,
+                &head.query,
                 &mut head.table_references,
                 &mut head.where_predicates,
                 &mut head.vtab_predicates,
@@ -686,6 +687,7 @@ fn prepare_one_select_plan(
 
 /// The values of a SELECT core that are alive while its FROM clause is planned.
 struct SelectHead {
+    query: QueryBindContext,
     columns: Vec<ResultColumn>,
     where_clause: Option<Box<ast::Expr>>,
     group_by: Option<ast::GroupBy>,
@@ -720,6 +722,7 @@ fn prepare_select_head(
     outer_query_refs: &[OuterQueryReference],
 ) -> Box<SelectHead> {
     Box::new(SelectHead {
+        query: QueryBindContext::default(),
         columns,
         where_clause,
         group_by,
@@ -750,6 +753,7 @@ fn finish_select_plan(
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<SelectPlan>> {
     let SelectHead {
+        mut query,
         columns,
         where_clause,
         group_by,
@@ -838,7 +842,7 @@ fn finish_select_plan(
             .dialect
             .exists_drops_result_columns(&exists_query);
     let named_windows = bind_window_clause(&window_clause, &columns, &order_by, resolver, program)?;
-    let query = QueryBindContext::select(named_windows);
+    query.windows.get_mut().1 = named_windows;
     let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),

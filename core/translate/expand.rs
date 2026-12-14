@@ -76,6 +76,7 @@ pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
     from: Option<FromClause>,
     scope: &BindScope,
+    query: &QueryBindContext,
     table_references: &mut TableReferences,
     where_predicates: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
@@ -95,6 +96,7 @@ pub(super) fn expand_select(
     }
 
     let from_scope = BindScope {
+        from_query: Some(query),
         ctes: scope.ctes,
         nested_from_clause: true,
         ..scope.parent.copied().unwrap_or_else(|| scope.root())
@@ -1711,6 +1713,27 @@ fn parse_table(
         if let Some(definition) = definition {
             bind_materialized_view(definition, id, &table, resolver, program, connection)?;
         }
+        // The projected columns of a table function can depend on its
+        // operands. Bind them while only earlier FROM items are visible.
+        let mut operands;
+        let args = if let Some(typing) = resolver
+            .statement
+            .filter(|_| !args.is_empty() && matches!(table.as_ref(), Table::Virtual(_)))
+        {
+            operands = args.to_vec();
+            super::expr::bind_table_operands(
+                &mut operands,
+                table_references,
+                from_scope,
+                resolver,
+                program,
+                connection,
+                |args, bind| typing.table_function(id, &table, args, bind),
+            )?;
+            operands.as_slice()
+        } else {
+            args
+        };
         return add_schema_table(
             table_references,
             resolver,

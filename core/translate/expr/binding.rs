@@ -111,6 +111,9 @@ pub struct BindScope<'a> {
     /// expression, which cannot have a subquery, and in the scope of a
     /// statement before it binds one of its clauses.
     pub(crate) query: Option<&'a QueryBindContext>,
+    /// A derived table sees the enclosing scope, but subqueries in a
+    /// table function's arguments belong to the query that owns FROM.
+    pub(crate) from_query: Option<&'a QueryBindContext>,
     /// The cell that holds the error of a misused aggregate call in the
     /// clause, in place of [QueryBindContext::codegen_error]. ORDER BY has
     /// its own, as SQLite drops the error of a term that it does not code.
@@ -159,16 +162,6 @@ pub(crate) struct QueryBindContext {
     /// reported only when the query is coded. Only a SELECT moves the error
     /// into its plan. Another context drops it.
     pub(crate) codegen_error: std::cell::RefCell<Option<LimboError>>,
-}
-
-impl QueryBindContext {
-    /// The context of a SELECT whose WINDOW clause has `named_windows`.
-    pub(crate) fn select(named_windows: Vec<crate::translate::plan::NamedWindowDef>) -> Self {
-        QueryBindContext {
-            windows: std::cell::RefCell::new((Vec::new(), named_windows)),
-            ..QueryBindContext::default()
-        }
-    }
 }
 
 /// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
@@ -1194,13 +1187,20 @@ pub(crate) fn bind_table_operands<T>(
         planning: Some((program, connection)),
         ..Default::default()
     };
+    let arguments = BindScope {
+        query: scope.from_query,
+        parent: Some(scope),
+        hidden_tables: scope.hidden_tables,
+        clause: SubqueryOrigin::ExprWithoutFromClause,
+        ..scope.root()
+    };
     let typing = resolver.statement.unwrap();
     let mut pending = Vec::new();
     for arg in args.iter_mut() {
         bind_operands(
             &mut binding,
             arg,
-            scope,
+            &arguments,
             resolver,
             typing,
             Some(&mut pending),
@@ -1213,7 +1213,7 @@ pub(crate) fn bind_table_operands<T>(
             },
         )?;
     }
-    with_subqueries(&mut binding, scope, resolver, &mut pending, |bind| {
+    with_subqueries(&mut binding, &arguments, resolver, &mut pending, |bind| {
         resolve(args, bind)
     })
 }
