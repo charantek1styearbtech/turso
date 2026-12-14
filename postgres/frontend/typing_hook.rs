@@ -1206,6 +1206,20 @@ fn lower(
     binding: &Binding,
 ) -> std::result::Result<(), ParseError> {
     use ast::Expr;
+    if let Expr::FunctionCall { name, args, .. } = &mut *expr {
+        if args.len() == 1 && is_cast_call(name.as_str(), binding) {
+            let ty = schema_type_name(schema, binding.result.id.0)
+                .map_err(|_| ParseError::not_supported(format!("cast to {name}")))?;
+            *expr = Expr::Cast {
+                binding: Some(ast::CastBinding {
+                    source: binding.inputs.first().map_or(UNKNOWN, |input| input.0),
+                    result: binding.result,
+                }),
+                expr: args.pop().unwrap(),
+                type_name: Some(ty),
+            };
+        }
+    }
     if let Expr::Cast {
         binding: slot @ None,
         ..
@@ -1335,6 +1349,10 @@ fn lower(
         ) => {
             if *direct != 0 && matches!(Builtins.aggregate(*oid), Some(('h', _))) {
                 return Err(ParseError::not_supported("hypothetical-set aggregate"));
+            }
+            if let Some(lookup) = turso_pg_parser::translator::description_lookup(*oid, args) {
+                *expr = lookup;
+                return Ok(());
             }
             let implementation = crate::procs::PROCS
                 .iter()
@@ -1485,6 +1503,27 @@ fn scalar_array_list(args: &mut [Box<ast::Expr>], not: bool) -> Option<ast::Expr
         not,
         rhs: std::mem::take(elements),
     })
+}
+
+// A function can have the name of a type and still do something other
+// than cast. Only a pg_cast entry identifies a selected cast function.
+fn is_cast_call(name: &str, binding: &Binding) -> bool {
+    use turso_pg_typing::resolve::CastMethod;
+    let target = i64::from(binding.result.id.0);
+    if Builtins.pg_type_oid(name) != Some(target) {
+        return false;
+    }
+    match binding.kind {
+        turso_pg_typing::Kind::Function { oid, .. } => {
+            let [(input, _)] = binding.inputs.as_slice() else {
+                return false;
+            };
+            Builtins
+                .pg_cast(i64::from(input.id.0), target)
+                .is_some_and(|row| row.method == CastMethod::Function(i64::from(oid)))
+        }
+        _ => true,
+    }
 }
 
 fn coerce_arguments(
