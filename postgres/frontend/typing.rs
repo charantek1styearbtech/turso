@@ -24,7 +24,10 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match typer.column_custom_type(expr) {
-                Some(ty) => ty,
+                Some(ty) => match expr {
+                    ast::Expr::Parameter(p) => ExprType::array(ty, p.custom_type().unwrap().array_dimensions),
+                    _ => ty,
+                },
                 None => typer
                     .register_column_type(expr)
                     .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -183,13 +186,37 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     }
 }
 
-/// The engine's type for pg_type oid `ty`, looked up by its typname.
-// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
-// typed nodes and the schema registers types by name. Remove it with type_of
-// once the typer types every node.
+/// Map an analyzed OID to the storage type registered in this schema.
+/// A dialect can describe a result even if the engine has no named type for it.
 fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
-    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
-    registered(typer, row.typname)
+    let Some((type_def, dimensions)) = registered_type(ty, typer.schema()) else {
+        return ExprType::NotKnownYet;
+    };
+    ExprType::array(
+        ExprType::Custom {
+            type_def,
+            params: Vec::new(),
+        },
+        dimensions,
+    )
+}
+
+pub(crate) fn registered_type(ty: ast::TypeId, schema: &Schema) -> Option<(Arc<TypeDef>, u32)> {
+    use turso_pg_typing::resolve::Catalog;
+    let oid = i64::from(ty.0);
+    // Vectors have an array subscript handler but their own output function.
+    if let Some(scalar) = turso_pg_catalog::PgType::by_oid(ty.0)
+        .and_then(|row| schema.get_type_def_unchecked(row.typname))
+    {
+        return Some((Arc::clone(scalar), 0));
+    }
+    if let Some(ty) = crate::catalog::custom_type(schema, oid) {
+        return Some((Arc::clone(ty.def), u32::from(ty.array_oid == oid)));
+    }
+    let element = turso_pg_typing::Builtins
+        .pg_type(oid)
+        .and_then(|row| crate::pg_type::built_in_type(row.array_element))?;
+    Some((Arc::clone(schema.get_type_def_unchecked(element.name)?), 1))
 }
 
 fn registered(typer: &ExprTyper, name: &str) -> ExprType {
@@ -746,6 +773,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn declared_array_parameters_keep_their_dimensions() {
+        let ty = ast::Type {
+            name: "int4".into(),
+            size: None,
+            array_dimensions: 1,
+        };
+        let parameter = ast::Parameter::declared(1.try_into().unwrap(), ty);
+        let stmt = prepare(ast::Expr::Parameter(parameter));
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.array_dimensions, 1);
+    }
+
+    #[test]
+    fn a_typed_array_uses_the_storage_type_of_its_element() {
+        let stmt = prepare(constant(ast::Literal::Null, 1007)); // int4[]
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.declared_name, "int4");
+        assert_eq!(info.array_dimensions, 1);
+    }
+
+    #[test]
+    fn a_dialect_type_can_have_no_storage_name() {
+        let stmt = prepare(constant(ast::Literal::Null, 3904)); // int4range has no storage type.
+        assert!(stmt.get_column_type_info(0).unwrap().is_none());
+    }
+
     fn connect() -> crate::Connection {
         let (_io, db) = crate::open_database(
             ":memory:",
@@ -755,5 +809,41 @@ mod tests {
         )
         .unwrap();
         crate::Connection::connect(&db).unwrap()
+    }
+
+    fn prepare(expr: ast::Expr) -> turso_core::Statement {
+        connect()
+            .inner()
+            .prepare_ast_stmt(ast::Stmt::Select(select(expr)))
+            .unwrap()
+    }
+
+    fn select(expr: ast::Expr) -> ast::Select {
+        ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(expr), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        }
+    }
+
+    fn constant(value: ast::Literal, oid: u32) -> ast::Expr {
+        ast::Expr::TypedConst {
+            value,
+            ty: ast::DialectType {
+                id: ast::TypeId(oid),
+                modifier: ast::TypeMod::NONE,
+            },
+        }
     }
 }

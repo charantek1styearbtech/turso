@@ -9009,3 +9009,10 @@ test an-array-of-nulls-has-text-elements-by-default {
 expect error {
     default expression is of type text
 }
+
+test array-casts-resolve-catalog-names-as-elements {
+    SELECT ('{pg_type}'::regclass[])[1]::oid, ('{int4}'::regtype[])[1]::oid;
+}
+expect {
+    1247|23
+}

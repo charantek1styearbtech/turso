@@ -2732,7 +2732,7 @@ fn attribute_type_oid(
         return element;
     }
     if is_enum {
-        return enum_array_type_oid(element);
+        return user_array_type_oid(element);
     }
     built_in_type(element)
         .map(|ty| ty.array_oid)
@@ -3568,8 +3568,8 @@ pub(crate) fn custom_type(schema: &Schema, oid: i64) -> Option<UserType<'_>> {
 pub(crate) fn user_types(schema: &Schema) -> impl Iterator<Item = UserType<'_>> {
     schema.type_registry().user_types().map(|(_, def)| {
         let oid = user_type_oid(def.stored_name());
-        let array_oid = if def.enum_values().is_some() {
-            enum_array_type_oid(oid)
+        let array_oid = if def.is_domain || def.enum_values().is_some() {
+            user_array_type_oid(oid)
         } else {
             0
         };
@@ -3678,7 +3678,7 @@ impl SnapshotRows for PgTypeTable {
                 Value::from_i64(0),     // typrelid
                 Value::Null,            // typsubscript
                 Value::from_i64(0),     // typelem
-                Value::from_i64(if is_enum { enum_array_type_oid(oid) } else { 0 }), // typarray
+                Value::from_i64(if is_enum { user_array_type_oid(oid) } else { 0 }), // typarray
                 enum_proc(3506),        // typinput (enum_in)
                 enum_proc(3507),        // typoutput (enum_out)
                 enum_proc(3532),        // typreceive (enum_recv)
@@ -3721,7 +3721,7 @@ fn type_namespace_oid(type_def: &TypeDef) -> i64 {
 /// with them replaces these names.
 fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Vec<Value> {
     vec![
-        Value::from_i64(enum_array_type_oid(enum_oid)), // oid
+        Value::from_i64(user_array_type_oid(enum_oid)), // oid
         Value::Text(format!("_{enum_name}").into()),    // typname
         Value::from_i64(namespace_oid),                 // typnamespace
         Value::from_i64(10),                            // typowner
@@ -3765,10 +3765,10 @@ pub(crate) fn user_type_oid(name: &str) -> i64 {
             % 10000) as i64
 }
 
-/// The oid of the array type of the enum type whose oid is `element_oid`.
+/// The oid of the array of the session type whose oid is `element_oid`.
 /// The oids of the types of the schema are in 50000..60000, and these are in
 /// 60000..70000.
-pub(crate) fn enum_array_type_oid(element_oid: i64) -> i64 {
+fn user_array_type_oid(element_oid: i64) -> i64 {
     element_oid + 10000
 }
 
@@ -6964,6 +6964,25 @@ mod tests {
             .unwrap();
         conn.set_search_path(Some(vec!["public".to_string()]));
         conn
+    }
+
+    #[test]
+    fn a_domain_array_oid_identifies_the_domain_element() {
+        let (_io, db) = crate::open_database(
+            ":memory:",
+            None,
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = crate::Connection::connect(&db).unwrap();
+        conn.execute("CREATE DOMAIN amount AS int").unwrap();
+        let schema = conn.inner().current_schema();
+        let element = user_types(&schema).next().unwrap();
+        let array = custom_type(&schema, element.array_oid).unwrap();
+        assert!(array.def.is_domain);
+        assert_eq!(array.oid, element.oid);
+        assert_ne!(array.oid, array.array_oid);
     }
 
     #[test]
