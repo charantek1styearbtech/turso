@@ -238,6 +238,9 @@ impl TypedExpr {
     fn has_set(&self) -> bool {
         self.contains(|k| matches!(k, Kind::Function { set: true, .. }))
     }
+    fn has_aggregate(&self) -> bool {
+        query::aggregate_at(self, 0)
+    }
     fn has_window(&self) -> bool {
         self.contains(|k| {
             matches!(
@@ -273,6 +276,16 @@ pub fn analyze_expr(expr: &Expr, catalog: &dyn Catalog, inputs: Inputs<'_>) -> R
     Ok(value)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprContext {
+    Ordinary,
+    Scalar,
+    Having,
+    Group,
+    FromFunction,
+    WindowDefinition,
+}
+
 /// Metadata for table and subquery ids assigned by the core binder.
 #[derive(Default)]
 pub struct BoundStatement {
@@ -281,6 +294,7 @@ pub struct BoundStatement {
     pub joins: BTreeMap<usize, ast::JoinType>,
     pub tables: BTreeMap<usize, (usize, Relation)>,
     pub subqueries: BTreeMap<usize, TypedQuery>,
+    windows: Rc<RefCell<Vec<ast::Window>>>,
 }
 
 #[derive(Clone)]
@@ -292,8 +306,10 @@ struct Typer<'a> {
     params: &'a RefCell<BTreeMap<u32, u32>>,
     bound: &'a BoundStatement,
     pub observe: Option<Observe<'a>>,
+    defer_windows: bool,
     // Share deferred sort errors with expressions at this query level.
     sort_conflict: Rc<Cell<bool>>,
+    expr_context: ExprContext,
 }
 impl<'a> Typer<'a> {
     fn new(
@@ -310,7 +326,9 @@ impl<'a> Typer<'a> {
             params,
             bound,
             observe: None,
+            defer_windows: false,
             sort_conflict: Rc::default(),
+            expr_context: ExprContext::Ordinary,
         }
     }
     fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
