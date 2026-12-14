@@ -80,6 +80,7 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
 /// The arguments and the comparison of a typed call that records one.
 fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
     let ast::Expr::TypedCall {
+        argument_types: _,
         function: _function,
         args,
         result: _result,

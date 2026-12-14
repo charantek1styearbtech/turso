@@ -590,6 +590,7 @@ pub(crate) fn expr_contains_function(
                 schema_expr: _schema_expr,
             } => catalog.resolve_function(name.as_str(), 0)?,
             ast::Expr::TypedCall {
+                argument_types: _argument_types,
                 function,
                 args,
                 result: _result,

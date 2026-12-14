@@ -766,12 +766,14 @@ fn exprs_match(
         ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
         (
             Expr::TypedCall {
+                argument_types: _,
                 function: function1,
                 args: args1,
                 result: result1,
                 comparison: _comparison1,
             },
             Expr::TypedCall {
+                argument_types: _,
                 function: function2,
                 args: args2,
                 result: result2,
