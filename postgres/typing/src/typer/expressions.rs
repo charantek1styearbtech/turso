@@ -1,5 +1,6 @@
 // PostgreSQL 18.6 parse_expr.c and parse_node.c. See licenses/postgres-license.md.
 use super::*;
+use ast::Operator as Op;
 
 impl Typer<'_> {
     pub(super) fn typed(&self, expr: &Expr) -> Result<TypedExpr> {
@@ -74,6 +75,13 @@ impl Typer<'_> {
                 Ok(value)
             }
             Expr::Collate(e, n) => self.collate(e, n.as_str()),
+            Expr::Unary(op, e) => self.operator(
+                &[crate::execution::prefix_operator_name(op).unwrap().into()],
+                vec![self.typed(e)?],
+                None,
+            ),
+            Expr::Binary(l, op, r) => self.binary(l, op, r),
+            Expr::FunctionCall { schema_expr, args, .. } => self.call(schema_expr.syntax.as_deref(), args),
             Expr::Array { elements } => self.array(elements, None),
             Expr::Default => Err(reject("42601", "DEFAULT outside assignment")),
             _ => Err(Unsupported::Node(expr.into()).into()),
@@ -129,6 +137,19 @@ impl Typer<'_> {
         Ok(result)
     }
 
+    fn binary(&self, l: &Expr, op: &Op, r: &Expr) -> Result<TypedExpr> {
+        let symbol = match op {
+            Op::Concat => "||",
+            Op::ArrowRight => "->",
+            Op::ArrowRightShift => "->>",
+            Op::ArrayContains => "@>",
+            Op::ArrayOverlap => "&&",
+            _ => crate::execution::binary_operator_name(op)
+                .ok_or_else(|| Unsupported::Node(op.into()))?,
+        };
+        self.op(symbol, self.typed(l)?, self.typed(r)?)
+    }
+
     fn constant(&self, value: &Literal) -> Result<TypedExpr> {
         let oid = match value {
             Literal::Null | Literal::String(_) => UNKNOWNOID,
@@ -155,6 +176,15 @@ impl Typer<'_> {
         items.iter().map(|e| self.typed(e)).collect()
     }
 
+    fn call(&self, syntax: Option<&Syntax>, args: &[Box<Expr>]) -> Result<TypedExpr> {
+        match syntax {
+            Some(Syntax::Operator(names)) => self.operator(names, self.list(args)?, None),
+            Some(Syntax::ScalarArray(name, quantifier)) => {
+                self.operator(name, self.list(args)?, Some(*quantifier))
+            }
+            _ => Err(Unsupported::Call.into()),
+        }
+    }
     pub(super) fn array_input(
         &self,
         expr: &Expr,
