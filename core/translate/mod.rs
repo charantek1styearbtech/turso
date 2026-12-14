@@ -1487,3 +1487,157 @@ mod tests {
         ast::Expr::Literal(ast::Literal::String(format!("'{value}'")))
     }
 }
+
+impl Connection {
+    /// Resolve column references of a schema expression with the same
+    /// single-table scope that core uses for stored expressions.
+    pub fn bind_definition(
+        self: &Arc<Self>,
+        name: &str,
+        columns: Vec<String>,
+        expr: &mut ast::Expr,
+        typing: &dyn crate::dialect::StatementTyping,
+    ) -> Result<()> {
+        let schema = self.current_schema();
+        let table = metadata_table(&schema, name, columns);
+        let qualifiers = self.qualifiers(&schema);
+        let syms = self.syms.read();
+        let mut resolver = new_resolver(
+            &schema,
+            self,
+            &qualifiers,
+            &syms,
+            crate::statement::StatementOrigin::Root,
+        );
+        resolver.statement = Some(typing);
+        expr::bind_self_reference(
+            expr,
+            &table,
+            ast::TableInternalId::SELF_TABLE,
+            crate::NamespaceRef::root_of(crate::MAIN_DB_ID),
+            expr::SelfReference::Check,
+            &resolver,
+        )
+    }
+
+    /// Bind a query against supplied metadata. Stop before optimization
+    /// and bytecode generation.
+    pub fn analyze_statement(
+        self: &Arc<Self>,
+        stmt: ast::Stmt,
+        typing: &dyn crate::dialect::StatementTyping,
+    ) -> Result<()> {
+        use crate::alloc::TryClone;
+        assert!(typing.analysis_only());
+        let mut schema = self.current_schema().as_ref().try_clone()?;
+        let target = match &stmt {
+            ast::Stmt::Delete { tbl_name, .. } | ast::Stmt::Insert { tbl_name, .. } => {
+                Some(tbl_name)
+            }
+            ast::Stmt::Update(update) => Some(&update.tbl_name),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let table = metadata_table(&schema, target.name.as_str(), typing.relation(target)?);
+            let ns = self
+                .search_order()
+                .first()
+                .map(|q| q.target.id)
+                .unwrap_or(crate::NamespaceId::ROOT);
+            schema.insert_table(ns, target.name.as_str(), Arc::new(table));
+        }
+        let qualifiers = self.qualifiers(&schema);
+        let syms = self.syms.read();
+        let mut resolver = new_resolver(
+            &schema,
+            self,
+            &qualifiers,
+            &syms,
+            crate::statement::StatementOrigin::Root,
+        );
+        resolver.statement = Some(typing);
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            schema.ident_rules(),
+            None,
+            ProgramBuilderOpts::new(1, 32, 16),
+        );
+        program.prologue();
+        let root = &BindScope::default();
+        match stmt {
+            ast::Stmt::Select(select)
+            | ast::Stmt::CreateView { select, .. }
+            | ast::Stmt::CreateMaterializedView { select, .. }
+            | ast::Stmt::CreateTable {
+                body: ast::CreateTableBody::AsSelect(select),
+                ..
+            } => {
+                select::bind_select_plan(
+                    select,
+                    &resolver,
+                    &mut program,
+                    &[],
+                    root,
+                    plan::QueryDestination::Unset,
+                    self,
+                )?;
+            }
+            ast::Stmt::Insert {
+                with: ref _with,
+                or_conflict: ref _or_conflict,
+                tbl_name: ref _tbl_name,
+                columns: ref _columns,
+                body: ref _body,
+                returning: ref _returning,
+                overriding_system_value: _overriding_system_value,
+            } => {
+                translate_insert_statement(Box::new(stmt), &mut resolver, &mut program, self, root)?
+            }
+            ast::Stmt::Update(_) => {
+                plan_update_statement(Box::new(stmt), &resolver, &mut program, self, root)?;
+            }
+            ast::Stmt::Delete {
+                with: ref _with,
+                tbl_name: ref _tbl_name,
+                indexed: ref _indexed,
+                where_clause: ref _where_clause,
+                returning: ref _returning,
+                truncate: _truncate,
+            } => {
+                plan_delete_statement(Box::new(stmt), &resolver, &mut program, self, root)?;
+            }
+            _ => bail_parse_error!("statement has no query"),
+        }
+        Ok(())
+    }
+}
+
+fn metadata_table(schema: &Schema, name: &str, labels: Vec<String>) -> crate::schema::Table {
+    let columns = labels
+        .into_iter()
+        .map(|name| {
+            crate::schema::Column::new(
+                name,
+                String::new(),
+                None,
+                None,
+                crate::schema::Type::Null,
+                None,
+                Default::default(),
+            )
+        })
+        .collect();
+    let table = crate::schema::BTreeTable::new(
+        schema.ident_rules(),
+        0,
+        name.to_owned(),
+        vec![],
+        columns,
+        crate::schema::BTreeCharacteristics::HAS_ROWID,
+        vec![],
+        vec![],
+        vec![],
+        None,
+    );
+    crate::schema::Table::BTree(Arc::new(table))
+}

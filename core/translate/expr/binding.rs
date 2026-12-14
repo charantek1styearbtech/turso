@@ -602,6 +602,13 @@ fn bind_self_reference_of(
         qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
         Ok(WalkControl::Continue)
     })?;
+    if let Some(typing) = resolver.statement.filter(|s| s.analysis_only()) {
+        let mut binding = NameBinding {
+            tables: Some(&mut tables),
+            ..Default::default()
+        };
+        return bind_operands(&mut binding, expr, &scope, resolver, typing, None);
+    }
     bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
     if let Some(place) = place.filter(|_| qualified) {
         crate::bail_parse_error!("the \".\" operator prohibited in {place}")
@@ -1057,6 +1064,35 @@ fn bind_operands(
         || scope.allows_windows && contains_over_clause(expr);
     walk_expr_mut(expr, &mut |node| {
         defer |= matches!(node, Expr::Parameter(_));
+        if let Expr::FunctionCall {
+            name,
+            args,
+            schema_expr,
+            ..
+        } = node
+        {
+            if schema_expr.field_notation && matches!(*args[0], Expr::Id(_)) {
+                let result = bind_id(
+                    &mut args[0],
+                    &mut binding.tables,
+                    &mut binding.planning,
+                    scope.hidden_tables,
+                    scope,
+                    resolver,
+                    Some(name),
+                );
+                match result {
+                    Ok(_) if matches!(*args[0], Expr::Qualified(..)) => {
+                        *node = std::mem::take(&mut args[0]);
+                    }
+                    Ok(_) => return Ok(WalkControl::SkipChildren),
+                    Err(error) => {
+                        *node = typing.binding_error(depth, false, error);
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                }
+            }
+        }
         if !typing.analysis_only() && matches!(node, Expr::FunctionCall { .. }) {
             bind_row_arguments(node, binding.tables.as_deref_mut(), scope, resolver)?;
         }
@@ -1142,6 +1178,44 @@ fn defer_subquery(
         not_in: false,
         query_type,
     };
+}
+
+pub(crate) fn bind_table_operands<T>(
+    args: &mut [Box<Expr>],
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    resolve: impl FnOnce(&mut [Box<Expr>], Option<&SubqueryBinder<'_>>) -> Result<T>,
+) -> Result<T> {
+    let mut binding = NameBinding {
+        tables: Some(tables),
+        planning: Some((program, connection)),
+        ..Default::default()
+    };
+    let typing = resolver.statement.unwrap();
+    let mut pending = Vec::new();
+    for arg in args.iter_mut() {
+        bind_operands(
+            &mut binding,
+            arg,
+            scope,
+            resolver,
+            typing,
+            Some(&mut pending),
+        )?;
+        typing.expression_columns(
+            arg,
+            &BoundNames {
+                tables: binding.tables.as_deref(),
+                resolver,
+            },
+        )?;
+    }
+    with_subqueries(&mut binding, scope, resolver, &mut pending, |bind| {
+        resolve(args, bind)
+    })
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -1775,7 +1849,15 @@ fn bind_node(
             )?;
         }
         Expr::Id(_) => {
-            return bind_id(expr, referenced_tables, planning, excluded, scope, resolver);
+            return bind_id(
+                expr,
+                referenced_tables,
+                planning,
+                excluded,
+                scope,
+                resolver,
+                None,
+            );
         }
         Expr::Qualified(..) => {
             return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -1822,6 +1904,7 @@ fn bind_id(
     excluded: &[TableInternalId],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
+    field: Option<&ast::Name>,
 ) -> Result<WalkControl> {
     let Expr::Id(id) = expr else {
         unreachable!("bind_node calls bind_id for this kind of expression");
@@ -1982,6 +2065,36 @@ fn bind_id(
         return Ok(WalkControl::Continue);
     }
 
+    if field.is_some() || resolver.statement.is_some_and(|s| s.analysis_only()) {
+        let source = referenced_tables
+            .joined_tables()
+            .iter()
+            .find(|t| {
+                !excluded.contains(&t.internal_id) && alias_or_stored_name(t) == normalized_id
+            })
+            .map(|t| t.internal_id)
+            .or_else(|| {
+                referenced_tables
+                    .outer_query_refs()
+                    .iter()
+                    .find(|t| t.identifier == normalized_id)
+                    .map(|t| t.internal_id)
+            });
+        if let Some(table) = source {
+            // Only a name that did not match a column can denote a table row.
+            if let Some(field) = field {
+                *expr = Expr::Qualified(id.clone(), field.clone());
+                return Ok(WalkControl::Continue);
+            }
+            *expr = Expr::Column {
+                database: None,
+                table,
+                column: usize::MAX,
+                is_rowid_alias: false,
+            };
+            return Ok(WalkControl::SkipChildren);
+        }
+    }
     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
     // when DQS is enabled for DML statements. SQLite always does it in a
     // stored schema expression, and in a new one when DQS is enabled for
@@ -2127,6 +2240,22 @@ fn bind_doubly_qualified(
         name: tbl_name_clone,
         alias: None,
     };
+    if let Some(typing) = resolver.statement.filter(|s| s.analysis_only()) {
+        if referenced_tables.joined_tables().iter().any(|t| {
+            t.identifier == tbl_name_str
+                && !t.has_alias
+                && typing.table_namespace(t.internal_id, &db_name_str)
+        }) {
+            *expr = Expr::Qualified(tbl_name.clone(), col_name.clone());
+            return bind_qualified(
+                expr,
+                &mut Some(referenced_tables),
+                excluded,
+                scope,
+                resolver,
+            );
+        }
+    }
     let db_resolution = resolver.resolve_namespace(&qualified_name);
 
     if let Ok(namespace) = db_resolution.as_ref() {

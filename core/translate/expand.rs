@@ -1120,10 +1120,11 @@ fn parse_named_table(
             qualified_name,
             maybe_alias.as_ref(),
             &[],
+            None,
             indexed.clone(),
             connection,
         ),
-        ast::SelectTable::TableCall(qualified_name, args, maybe_alias, ..) => parse_table(
+        ast::SelectTable::TableCall(qualified_name, args, maybe_alias, syntax) => parse_table(
             table_references,
             resolver,
             program,
@@ -1132,6 +1133,7 @@ fn parse_named_table(
             qualified_name,
             maybe_alias.as_ref(),
             args,
+            syntax.as_deref(),
             None, // table-valued functions don't support INDEXED BY
             connection,
         ),
@@ -1613,6 +1615,7 @@ fn parse_table(
     qualified_name: &QualifiedName,
     maybe_alias: Option<&As>,
     args: &[Box<Expr>],
+    syntax: Option<&ast::TableSyntax>,
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -1622,7 +1625,7 @@ fn parse_table(
     );
     let table_name = &qualified_name.name;
 
-    if qualified_name.namespace.is_none() {
+    if syntax.is_none() && qualified_name.namespace.is_none() {
         if let Some((cte_definition, defining_scope)) = from_scope
             .ctes
             .and_then(|ctes| ctes.find(&normalized_qualified_name))
@@ -1642,6 +1645,54 @@ fn parse_table(
         }
     }
 
+    if let Some(typing) = resolver.statement.filter(|s| s.analysis_only()) {
+        let mut args = args.to_vec();
+        let mut hidden = vec![];
+        if matches!(syntax, Some(ast::TableSyntax::Sample { .. })) {
+            let relation = qualified_name;
+            if relation.namespace.is_none()
+                && from_scope
+                    .ctes
+                    .is_some_and(|c| c.find(relation.name.as_str()).is_some())
+            {
+                typing.derived_sample()?;
+            }
+            hidden.extend(
+                table_references
+                    .joined_tables()
+                    .iter()
+                    .map(|t| t.internal_id),
+            );
+        }
+        let arg_scope = BindScope {
+            hidden_tables: &hidden,
+            ..*from_scope
+        };
+        let id = program.table_reference_counter.next();
+        let (name, columns) = super::expr::bind_table_operands(
+            &mut args,
+            table_references,
+            &arg_scope,
+            resolver,
+            program,
+            connection,
+            |args, bind| typing.table_source(id, maybe_alias, qualified_name, syntax, args, bind),
+        )?;
+        let table = super::metadata_table(resolver.schema(), &name, columns);
+        return add_schema_table(
+            table_references,
+            resolver,
+            id,
+            vtab_predicates,
+            &table,
+            NamespaceRef::root_of(crate::MAIN_DB_ID),
+            name.clone(),
+            &ast::Name::exact(name),
+            maybe_alias,
+            &[],
+            indexed,
+        );
+    }
     // Resolve table using connection's with_schema method
     let namespace = resolver.resolve_queried_table(qualified_name)?;
     let database_id = namespace.database_id;
@@ -2686,6 +2737,41 @@ pub(super) fn expand_result_columns(
         match column {
             ResultColumn::Star => {
                 expand_star(table_references, &mut expanded, long_names, resolver)?
+            }
+            ResultColumn::TableStar(name)
+                if resolver.statement.is_some()
+                    && !table_references
+                        .joined_tables()
+                        .iter()
+                        .any(|t| t.identifier == name.as_str()) =>
+            {
+                let outer = table_references
+                    .outer_query_refs()
+                    .iter()
+                    .find(|t| t.identifier == name.as_str());
+                let Some(outer) = outer else {
+                    crate::bail_parse_error!("no such table: {}", name.as_str());
+                };
+                let id = outer.internal_id;
+                let columns = outer
+                    .table
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.name.clone(), c.is_rowid_alias()))
+                    .collect::<Vec<_>>();
+                for (column, label, is_rowid_alias) in columns {
+                    table_references.mark_column_used(id, column);
+                    expanded.push(ResultColumn::Expr(
+                        Box::new(Expr::Column {
+                            database: None,
+                            table: id,
+                            column,
+                            is_rowid_alias,
+                        }),
+                        Some(As::As(ast::Name::exact(label))),
+                    ));
+                }
             }
             ResultColumn::TableStar(name) => expand_table_star(
                 resolver.schema().ident_rules(),
