@@ -247,7 +247,39 @@ impl PostgreSQLTranslator {
             }
             SelectTable::Select { select, .. } => self.lower_select(select)?,
             SelectTable::Sub(from, _) => self.lower_from(from)?,
-            SelectTable::TableCall(_, args, _, _) => {
+            SelectTable::TableCall(_, calls, alias, Some(syntax)) => {
+                let ast::TableSyntax::Functions {
+                    definitions,
+                    ordinality,
+                } = syntax.as_ref()
+                else {
+                    return Err(ParseError::not_supported("TABLESAMPLE"));
+                };
+                let [fields] = definitions.as_slice() else {
+                    unreachable!("multiple FROM functions were rejected")
+                };
+                let Expr::FunctionCall {
+                    name,
+                    args,
+                    schema_expr,
+                    ..
+                } = *calls.pop().expect("FROM function")
+                else {
+                    return Err(ParseError::not_supported("function in FROM"));
+                };
+                let range = super::RangeFunction {
+                    alias: alias.as_ref(),
+                    ordinality: *ordinality,
+                };
+                *table = self.lower_range_function(
+                    &range,
+                    name.as_str(),
+                    args,
+                    schema_expr.catalog_qualified,
+                    fields,
+                )?;
+            }
+            SelectTable::TableCall(_, args, _, None) => {
                 for arg in args {
                     self.lower_expr(arg)?;
                 }

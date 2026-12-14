@@ -1,6 +1,6 @@
 //! Written SQL forms that use the ordinary call argument walker.
 use super::{
-    ast, extract_key_columns, function_call, type_name_integer_typmods,
+    ast, exact_name, extract_key_columns, function_call, type_name_integer_typmods,
     type_size_of_modifiers, ParseError, PostgreSQLTranslator,
 };
 use pg_query::protobuf::{self as pg, node::Node};
@@ -185,6 +185,155 @@ impl PostgreSQLTranslator {
         schema_expr.syntax = Some(Box::new(syntax));
         call
     }
+
+    pub(super) fn table_sample(
+        &self,
+        sample: &pg::RangeTableSample,
+    ) -> Result<ast::SelectTable, ParseError> {
+        self.require_execution(Err(ParseError::not_supported("TABLESAMPLE")));
+        let Some(Node::RangeVar(table)) = &sample.relation.as_ref().unwrap().node else {
+            return Err(ParseError::not_supported("sampling a derived table"));
+        };
+        let ast::SelectTable::Table(relation, alias, _) = self.translate_range_var(table)? else {
+            unreachable!("range variable must translate to a table")
+        };
+        let syntax = ast::TableSyntax::Sample {
+            method: extract_key_columns(&sample.method)?,
+            repeatable: sample.repeatable.is_some(),
+        };
+        let args = sample
+            .args
+            .iter()
+            .chain(sample.repeatable.as_deref())
+            .map(|item| self.translate_expr(item).map(Box::new))
+            .collect::<Result<_, _>>()?;
+        Ok(ast::SelectTable::TableCall(
+            relation,
+            args,
+            alias,
+            Some(Box::new(syntax)),
+        ))
+    }
+
+    pub(super) fn translate_range_function(
+        &self,
+        range: &pg::RangeFunction,
+    ) -> Result<ast::SelectTable, ParseError> {
+        let mut args = vec![];
+        if range.functions.len() > 1 {
+            self.require_execution(Err(ParseError::not_supported(
+                "ROWS FROM with several functions",
+            ).with_hint("Call each function WITH ORDINALITY, FULL JOIN them on the ordinality columns, and ORDER BY the ordinality to keep the row order.")));
+        }
+        if range.ordinality && !range.coldeflist.is_empty() {
+            self.require_execution(Err(ParseError::sqlstate(
+                super::SQLSTATE_SYNTAX_ERROR,
+                "WITH ORDINALITY cannot be used with a column definition list",
+            )));
+        }
+        let mut name = None;
+        let mut definitions = Vec::new();
+        for item in &range.functions {
+            let call = match &item.node {
+                Some(Node::List(l)) => l
+                    .items
+                    .first()
+                    .ok_or_else(|| ParseError::internal_error("empty FROM function"))?,
+                _ => item,
+            };
+            let Some(Node::FuncCall(f)) = &call.node else {
+                return Err(ParseError::not_supported("FROM expression"));
+            };
+            super::check_xml_function(&f.funcname)?;
+            self.require_execution(
+                super::object_name(&f.funcname, super::is_pg_catalog, "function").map(|_| ()),
+            );
+            let func_name = self.call_name(f)?;
+            self.require_execution(Self::check_from_call(f));
+            if name.is_none() {
+                name = extract_key_columns(&f.funcname)?.pop();
+            }
+            let mut fields = range.coldeflist.as_slice();
+            if let Some(Node::List(l)) = &item.node {
+                if let Some(Node::List(inner)) = l.items.get(1).and_then(|n| n.node.as_ref()) {
+                    if !fields.is_empty() {
+                        return Err(ParseError::not_supported(
+                            "a column definition list both inside and after ROWS FROM",
+                        ));
+                    }
+                    fields = &inner.items;
+                }
+            }
+            let fields = fields
+                .iter()
+                .map(|field| {
+                    let Some(Node::ColumnDef(col)) = &field.node else {
+                        return Err(ParseError::internal_error("invalid record column"));
+                    };
+                    let ty = col
+                        .type_name
+                        .as_ref()
+                        .ok_or_else(|| ParseError::internal_error("missing record column type"))?;
+                    let mut declared = written_type(ty)?;
+                    match self.read_type_name(ty) {
+                        Ok(written) if crate::names::is_mangled_name(written.base()) => {
+                            written.base().clone_into(&mut declared.name)
+                        }
+                        Err(error) => self.require_execution(Err(error)),
+                        _ => {}
+                    }
+                    Ok((col.colname.clone(), declared))
+                })
+                .collect::<Result<Vec<_>, ParseError>>()?;
+            args.push(Box::new(self.translate_func_call(f, func_name)?));
+            definitions.push(fields);
+        }
+        let name = ast::QualifiedName::single(exact_name(
+            name.ok_or_else(|| ParseError::internal_error("empty FROM functions"))?,
+        ));
+        let alias = range
+            .alias
+            .as_ref()
+            .map(|a| {
+                let name = exact_name(&a.aliasname);
+                if a.colnames.is_empty() {
+                    Ok(ast::As::Elided(name))
+                } else {
+                    Ok(ast::As::TableColumns {
+                        name: Box::new(name),
+                        columns: super::alias_column_names(a)?
+                            .into_iter()
+                            .map(exact_name)
+                            .collect(),
+                    })
+                }
+            })
+            .transpose()?;
+        Ok(ast::SelectTable::TableCall(
+            name,
+            args,
+            alias,
+            Some(Box::new(ast::TableSyntax::Functions {
+                definitions,
+                ordinality: range.ordinality,
+            })),
+        ))
+    }
+    pub(super) fn check_from_call(f: &pg::FuncCall) -> Result<(), ParseError> {
+        if f.func_variadic
+            || f.agg_star
+            || f.agg_distinct
+            || f.agg_filter.is_some()
+            || !f.agg_order.is_empty()
+            || f.agg_within_group
+            || f.over.is_some()
+        {
+            return Err(ParseError::not_supported(
+                "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn sql_value(op: pg::SqlValueFunctionOp) -> ast::SqlValue {
@@ -293,6 +442,7 @@ fn preparation_checks_cannot_change_the_next_translation() {
         "SELECT 1 AS n FROM pg_class AS c(x)",
         "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
         "SELECT ARRAY[1,2] OPERATOR(app.||) ARRAY[3]",
+        "SELECT * FROM ROWS FROM (generate_series(1,2), generate_series(3,4))",
     ] {
         let raw = crate::parse(sql).unwrap();
         let source = translator.translate(&raw).unwrap();
