@@ -197,6 +197,41 @@ impl Statement<'_> {
         }
     }
 
+    fn lookup(&self, name: &ast::QualifiedName) -> Result<Relation> {
+        let Source::Snapshot {
+            catalog, inputs, ..
+        } = &self.source
+        else {
+            unreachable!()
+        };
+        let namespaces = match &name.namespace {
+            Some(ns) => vec![catalog
+                .namespace(ns.as_str())
+                .ok_or_else(|| crate::sqlstate_error("42P01", "unknown relation", None))?],
+            None => catalog
+                .namespace("pg_temp")
+                .into_iter()
+                .chain(catalog.search_path().iter().copied())
+                .collect(),
+        };
+        let relation = namespaces
+            .into_iter()
+            .find_map(|ns| {
+                inputs
+                    .relations
+                    .iter()
+                    .find(|r| r.name == name.name.as_str() && r.namespace == ns)
+            })
+            .ok_or_else(|| {
+                crate::sqlstate_error(
+                    "42P01",
+                    format!("relation {} does not exist", name.name.as_str()),
+                    None,
+                )
+            })?;
+        Ok(relation.clone())
+    }
+
     fn resolve_operands(
         &self,
         expr: &mut ast::Expr,
@@ -401,6 +436,141 @@ impl Statement<'_> {
     }
     fn skip_execution(&self) -> bool {
         self.analysis_only() || self.state.borrow().execution_error.is_some()
+    }
+    fn relation(&self, name: &ast::QualifiedName) -> Result<Vec<String>> {
+        let relation = self.lookup(name)?;
+        Ok(relation.columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    fn table_function(
+        &self,
+        id: ast::TableInternalId,
+        table: &turso_core::schema::Table,
+        args: &mut [Box<ast::Expr>],
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()> {
+        let name = turso_pg_parser::translator::written_table_function(table.name());
+        for arg in args.iter_mut() {
+            self.expression(arg, SubqueryOrigin::ExprWithoutFromClause, false, bind)?;
+        }
+        let mut state = self.state.borrow_mut();
+        let (bound, arm) = state.current_arm();
+        if table.name() == "json_each" {
+            // The recordset translator reads the JSON document from
+            // value and the name of its kind from type. This scan is
+            // internal. User calls of json_each scan pg_json_each.
+            let mut columns = vec![];
+            for (column, oid) in [("key", 23), ("value", 114), ("type", 25)] {
+                columns.push(Column {
+                    name: column.into(),
+                    ty: ast::DialectType {
+                        id: ast::TypeId(oid),
+                        modifier: ast::TypeMod::NONE,
+                    },
+                    collation: Builtins.pg_type(i64::from(oid)).unwrap().collation,
+                });
+            }
+            let relation = Relation {
+                name: table.name().into(),
+                columns,
+                ..Default::default()
+            };
+            bound.tables.insert(id.into(), (0, relation));
+            return Ok(());
+        }
+        let Some(name) = name else { return Ok(()) };
+        let typer = self.typer(bound);
+        let clauses = &mut arm.query.clauses;
+        let values = clauses.split_off(clauses.len() - args.len());
+        let mut relation = Relation {
+            name: name.into(),
+            ..Default::default()
+        };
+        // transformRangeFunction expands a multi-argument unnest into one
+        // independently resolved call per array.
+        if name == "unnest" {
+            for value in values {
+                clauses.push(
+                    typer
+                        .project_call(&mut relation, vec![value])
+                        .map_err(analysis_error)?,
+                );
+            }
+        } else {
+            clauses.push(
+                typer
+                    .project_call(&mut relation, values)
+                    .map_err(analysis_error)?,
+            );
+        }
+        for (col, physical) in relation.columns.iter_mut().zip(table.columns()) {
+            col.name = physical.name.clone();
+        }
+        bound.tables.insert(id.into(), (0, relation));
+        Ok(())
+    }
+
+    fn table_source(
+        &self,
+        id: ast::TableInternalId,
+        alias: Option<&ast::As>,
+        name: &ast::QualifiedName,
+        syntax: Option<&ast::TableSyntax>,
+        args: &mut [Box<ast::Expr>],
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<(String, Vec<String>)> {
+        let mut relation = self.with_arm(bind, None, |typer, arm| {
+            let clauses = &mut arm.query.clauses;
+            Ok(match syntax {
+                Some(ast::TableSyntax::Functions {
+                    definitions,
+                    ordinality,
+                }) => typer
+                    .table_function(
+                        alias.map_or(&name.name, ast::As::name).as_str(),
+                        args,
+                        definitions,
+                        *ordinality,
+                        clauses,
+                    )
+                    .map_err(analysis_error)?,
+                Some(ast::TableSyntax::Sample { method, repeatable }) => {
+                    let table = self.lookup(name)?;
+                    clauses.push(
+                        typer
+                            .sample(&table, method, args, *repeatable)
+                            .map_err(analysis_error)?,
+                    );
+                    table
+                }
+                _ => self.lookup(name)?,
+            })
+        })?;
+        if let Some(bind) = bind {
+            for arg in args {
+                bind.restore(arg)?;
+            }
+        }
+        if let Some(ast::As::TableColumns { columns, .. }) = alias {
+            if columns.len() > relation.columns.len() {
+                return Err(crate::sqlstate_error(
+                    "42P10",
+                    "too many table aliases",
+                    None,
+                ));
+            }
+            for (column, label) in relation.columns.iter_mut().zip(columns) {
+                column.name = label.as_str().into();
+            }
+        }
+        let names = relation.columns.iter().map(|c| c.name.clone()).collect();
+        let name = relation.name.clone();
+        self.state
+            .borrow_mut()
+            .bound
+            .tables
+            .insert(id.into(), (0, relation));
+        Ok((name, names))
     }
     fn check_order(&self, expr: &ast::Expr) -> Result<()> {
         if matches!(expr, ast::Expr::Literal(ast::Literal::Keyword(word)) if turso_pg_parser::role_keyword::RoleKeyword::from_word(word).is_some())
@@ -640,6 +810,22 @@ impl Statement<'_> {
         if !self.analysis_only() {
             turso_pg_parser::translator::PostgreSQLTranslator::lower_limit(expr, offset);
         }
+    }
+    fn derived_sample(&self) -> Result<()> {
+        Err(crate::error::not_supported(
+            "TABLESAMPLE on a derived table",
+        ))
+    }
+    fn table_namespace(&self, id: ast::TableInternalId, name: &str) -> bool {
+        let Source::Snapshot { catalog, .. } = &self.source else {
+            unreachable!()
+        };
+        self.state
+            .borrow()
+            .bound
+            .tables
+            .get(&usize::from(id))
+            .is_some_and(|(_, t)| Some(t.namespace) == catalog.namespace(name))
     }
     fn group_names(&self, expr: &ast::Expr) -> bool {
         matches!(expr,ast::Expr::FunctionCall{schema_expr,..} if matches!(schema_expr.syntax.as_deref(),Some(Syntax::GroupingSet(_))))
