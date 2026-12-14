@@ -1138,6 +1138,7 @@ impl Bindings {
             if let Some(b) = bindings.remove(&std::ptr::from_ref(e)) {
                 lower(schema, syms, e, &b).map_err(crate::error::sql_parse_error)?;
             }
+            turso_pg_parser::translator::lower_row_null_test(e);
             Ok(())
         })?;
         assert!(bindings.is_empty(), "analyzed operand was not lowered");
@@ -1370,6 +1371,21 @@ fn lower(
                 schema_expr.result = Some(binding.result);
                 schema_expr.operator = Some("~~*".into());
                 *expr = Expr::Unary(ast::UnaryOperator::Not, Box::new(std::mem::take(expr)));
+                return Ok(());
+            }
+            if let Some(op @ ("~*" | "!~*")) = schema_expr.operator.as_deref() {
+                let [lhs, pattern]: [_; 2] = std::mem::take(args).try_into().unwrap();
+                *expr = Expr::Like {
+                    lhs,
+                    not: op == "!~*",
+                    op: ast::LikeOperator::Regexp,
+                    rhs: Box::new(Expr::Binary(
+                        Box::new(Expr::Literal(ast::Literal::String("'(?i)'".into()))),
+                        ast::Operator::Concat,
+                        pattern,
+                    )),
+                    escape: None,
+                };
                 return Ok(());
             }
             if schema_expr.operator.as_deref() == Some("<@") {
