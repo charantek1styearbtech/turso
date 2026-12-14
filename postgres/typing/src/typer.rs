@@ -4,10 +4,11 @@
 use crate::{
     catalog::{Column, Relation},
     resolve::{self, catalog::*, ResolveError},
-    Catalog, Error, Unsupported,
+    Catalog, Coercion, Error, Unsupported,
 };
 use std::{cell::RefCell, collections::BTreeMap};
 use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
+use turso_ast::Quantifier;
 
 mod calls;
 mod convert;
@@ -16,6 +17,9 @@ mod query;
 
 type Result<T> = std::result::Result<T, Error>;
 
+// A cast can fold to a constant or return its operand. Only the
+// pre-conversion type distinguishes a literal input from a relabel.
+type Observe<'a> = &'a dyn Fn(&Expr, &TypedExpr, Option<DialectType>);
 /// The input function for an unknown constant, supplied by the session or
 /// by the reference database when analyzing a catalog snapshot.
 pub trait LiteralReader {
@@ -109,7 +113,7 @@ pub enum Kind {
         handler: u32,
     },
     Operator {
-        quantifier: Option<ast::Quantifier>,
+        quantifier: Option<Quantifier>,
         oid: u32,
         function: u32,
     },
@@ -221,6 +225,14 @@ impl TypedExpr {
     fn oid(&self) -> i64 {
         i64::from(self.ty.id.0)
     }
+    // nodeFuncs.c exprTypmod. A common modifier survives only when all
+    // converted alternatives have the same type and modifier.
+    fn common_modifier(values: &[Self]) -> TypeMod {
+        match values.first() {
+            Some(first) if values.iter().all(|e| e.ty == first.ty) => first.ty.modifier,
+            _ => TypeMod::NONE,
+        }
+    }
     fn with_modifier(mut self, modifier: i32) -> Self {
         self.ty.modifier = TypeMod(modifier);
         self
@@ -253,6 +265,7 @@ struct Typer<'a> {
     relations: &'a [Relation],
     params: &'a RefCell<BTreeMap<u32, u32>>,
     bound: &'a BoundStatement,
+    pub observe: Option<Observe<'a>>,
 }
 impl<'a> Typer<'a> {
     fn new(
@@ -268,6 +281,7 @@ impl<'a> Typer<'a> {
             relations: inputs.relations,
             params,
             bound,
+            observe: None,
         }
     }
     fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
@@ -335,10 +349,24 @@ impl<'a> Typer<'a> {
         Ok(input)
     }
 
+    fn construct(&self, name: &'static str, oid: i64, args: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let modifier = match name {
+            "case" | "coalesce" | "minmax" | "values" | "set operation" | "join" => {
+                TypedExpr::common_modifier(&args)
+            }
+            _ => TypeMod::NONE,
+        };
+        Ok(self
+            .node(Kind::Construct(name), oid, args)?
+            .with_modifier(modifier.0))
+    }
     fn type_row(&self, id: i64) -> Result<TypeRow> {
         self.catalog
             .pg_type(id)
             .ok_or_else(|| Unsupported::TypeName.into())
+    }
+    fn base(&self, id: i64) -> Result<i64> {
+        Ok(get_base_type(self.catalog, id)?)
     }
     fn array_type(&self, elem: i64) -> Result<i64> {
         let oid = self.type_row(elem)?.array_type;
