@@ -417,6 +417,305 @@ fn run_generated(
     assert_eq!(failures, 0);
 }
 
+#[test]
+fn xml_requires_feature_support() {
+    let ordinary = parse("SELECT '<x/>'::text AS xml").unwrap();
+    PostgreSQLTranslator::new().prepare(&ordinary).unwrap();
+    PostgreSQLTranslator::new().translate(&ordinary).unwrap();
+    for sql in include_str!("xml_refusals.cases").lines() {
+        let raw = parse(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        for result in [
+            PostgreSQLTranslator::new().prepare(&raw).map(|_| ()),
+            PostgreSQLTranslator::new().translate(&raw).map(|_| ()),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(turso_pg_parser::ParseError::Sqlstate {
+                        sqlstate: "0A000",
+                        ..
+                    })
+                ),
+                "{sql}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn expanded_regressions() {
+    let mut lines = include_str!("expanded.cases").lines();
+    assert_eq!(run("expanded", lines.next().unwrap(), lines), 0);
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn symmetric_between_checks_both_orders() {
+    let pg = connection(LivePg::connect_from_env());
+    let s = Snapshot::read(&pg);
+    for (sql, join) in [
+        ("SELECT 1 BETWEEN SYMMETRIC 2::int8 AND 0::int4", "or"),
+        ("SELECT 1 NOT BETWEEN SYMMETRIC 2::int8 AND 0::int4", "and"),
+    ] {
+        let parsed = PostgreSQLTranslator::new()
+            .translate(&parse(sql).unwrap())
+            .unwrap();
+        let tree = analyze(&pg, &s, &parsed).unwrap();
+        let predicate = &tree.query.targets[0];
+        assert_eq!(predicate.kind, Kind::Construct(join), "{sql}");
+        assert_eq!(predicate.children.len(), 2);
+        for (pair, bounds) in predicate.children.iter().zip([[20, 23], [23, 20]]) {
+            assert_eq!(pair.children.len(), 2);
+            for (comparison, bound) in pair.children.iter().zip(bounds) {
+                assert!(matches!(comparison.kind, Kind::Operator { .. }));
+                assert_eq!(comparison.argument_types[1], bound);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn grouped_primary_key() {
+    let cases = [
+        "SELECT i, t FROM ty GROUP BY i, j",
+        "SELECT a.t FROM ty a GROUP BY a.i, a.j",
+        "SELECT (SELECT a.t) FROM ty a GROUP BY a.i, a.j",
+        "SELECT i, t FROM ty GROUP BY i",
+        "SELECT i, t FROM ty GROUP BY GROUPING SETS ((i,j),(i))",
+        "SELECT i, t FROM ty GROUP BY GROUPING SETS ((i,j),(i,j,t))",
+        "SELECT a.t FROM ty a, ty b GROUP BY a.i, b.j",
+        "SELECT t FROM (SELECT * FROM ty) a GROUP BY i, j",
+    ];
+    assert_eq!(
+        run(
+            "grouped keys",
+            "CREATE TEMP TABLE ty (i int, j int, t text, PRIMARY KEY(i,j))",
+            cases.into_iter(),
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn assignments() {
+    let cases = [
+        "INSERT INTO ty VALUES ($1, $2) RETURNING i, t",
+        "INSERT INTO ty(i,i) VALUES (1,1) RETURNING i",
+        "INSERT INTO ty VALUES (1,'a') RETURNING max(i)",
+        "UPDATE ty SET i=1 RETURNING row_number() OVER ()",
+        "UPDATE ty SET i=1 RETURNING generate_series(1,2)",
+        "UPDATE ty SET i=sum(i)",
+        "UPDATE ty SET i=row_number() OVER ()",
+        "UPDATE ty SET i=generate_series(1,2)",
+        "UPDATE ty SET i=1,i=2",
+        "UPDATE ty SET i=1,i=nosuch",
+        "DELETE FROM ty RETURNING count(*)",
+        "UPDATE ty SET i=DEFAULT RETURNING i",
+        "INSERT INTO ty (i) VALUES (DEFAULT) RETURNING *",
+        "UPDATE ty SET t=42 WHERE i=1 RETURNING t",
+        "UPDATE ty SET i=1 FROM ty b WHERE ty.i=b.i RETURNING *",
+        "UPDATE ty SET i=1 FROM ty b WHERE ty.i=b.i RETURNING b.i",
+        "INSERT INTO ty (i) VALUES ('nonsense') RETURNING i",
+        "INSERT INTO ty (i) SELECT '1' RETURNING i+1",
+        "INSERT INTO ty (t) VALUES (1),(NULL) RETURNING t",
+        "INSERT INTO ty DEFAULT VALUES RETURNING *",
+        "UPDATE ty SET i=$1, t=$1::integer",
+        "UPDATE ty SET i=$1::integer, t=$1",
+        "UPDATE ty SET i=$1, t=$1 WHERE i=$1",
+        "UPDATE ty SET t=$1 WHERE i=$1",
+        "UPDATE ty SET i=$1::int RETURNING $1",
+        "UPDATE ty SET i=$1::int RETURNING $1::bigint",
+        "UPDATE ty SET i=$1 RETURNING $1::bigint",
+        "UPDATE ty SET t=$1 RETURNING $1::int",
+        "UPDATE ty SET i=$1::bigint RETURNING $1::int",
+        "UPDATE ty SET i=1 WHERE i=$1 RETURNING $1::bigint",
+        "UPDATE ty SET i=$1 WHERE i=$1 RETURNING $1",
+        "UPDATE ty SET i=$1 WHERE i=$1 RETURNING $1::text",
+        "UPDATE ty SET i=$1::int WHERE t=$1 RETURNING $1",
+        "UPDATE ty SET i=$1 WHERE $2 RETURNING $2",
+        "UPDATE ty SET t=$1 + 1 WHERE i=$1 RETURNING $1",
+        "UPDATE ty SET i=$1 WHERE $1::bigint = 1 RETURNING $1::integer",
+        "UPDATE ty SET i=$1 + 1 WHERE $1::bigint = 1 RETURNING $1",
+        "UPDATE ty SET i=1 FROM ty a WHERE ty.i=$1 RETURNING a.i,$1",
+        "UPDATE ty SET i=1 WHERE i=$1 RETURNING (SELECT $1)",
+        "UPDATE ty SET i=1 WHERE i=$1 RETURNING pg_typeof($1)",
+        "UPDATE ty SET i=$1 WHERE $1::text='1' RETURNING $1",
+        "UPDATE ty SET i='bad' WHERE i=true RETURNING ty.i",
+        "UPDATE ty SET i=1/false WHERE i=1 RETURNING nonexistent",
+        "UPDATE ty SET i=1 WHERE i=true RETURNING nonexistent",
+        "UPDATE ty SET t=$1 WHERE i=$2 RETURNING t,$2",
+        "UPDATE ty SET i=1 WHERE i=$1 RETURNING $1",
+        "UPDATE ty SET i=1 WHERE $1 RETURNING $1",
+        "UPDATE ty SET i=1 WHERE i=$1 RETURNING $1::text",
+        "UPDATE ty SET i=$1 RETURNING $1",
+        "DELETE FROM ty WHERE i=$1 RETURNING $1",
+        "INSERT INTO ty(i) VALUES ($1) RETURNING $1",
+        "UPDATE ty SET i=$1, t=i WHERE i=$2 RETURNING i, $1",
+        "UPDATE ty SET i=$1, t=$1",
+        "UPDATE ty SET i=$1, t=$1::text",
+        "UPDATE ty SET t=$1, i=$1",
+        "UPDATE ty SET t=$1, i=$1::int",
+        "UPDATE ty SET i=$1, t=$1::varchar",
+        "UPDATE ty SET i=$1, t=$1::text RETURNING $1::int",
+        "INSERT INTO ty(i,t) SELECT $1,$1",
+        "INSERT INTO ty(i,t) SELECT $1,$1::text",
+        "INSERT INTO ty(i,t) VALUES ($1,$1),($1,$1)",
+        "UPDATE ty SET i=$1,t=$1 WHERE i=$1",
+        "UPDATE ty SET i=$1,t=$1 WHERE t=$1",
+        "INSERT INTO ty(i,t) VALUES ($1,$1)",
+        "INSERT INTO ty(i,t) VALUES ($1,$1::text)",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,$1)",
+        "INSERT INTO ty(i,t) VALUES ($1,$1) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1::int,$1) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,($1 + 1)) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,upper($1)) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,$1::int) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,upper($1))",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,$1::text)",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,$1::int)",
+        "INSERT INTO ty(i,t) VALUES ($1,DEFAULT),(DEFAULT,$1)",
+        "INSERT INTO ty(i,t) VALUES($1, (SELECT $1::text))",
+        "INSERT INTO ty(i,t) VALUES(DEFAULT,$1) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,$1) RETURNING $1",
+        "INSERT INTO ty(i,t) VALUES ($1,'ok'),(2,'go') RETURNING $1",
+        "INSERT INTO ty(i,t) SELECT $1,'ok' RETURNING $1",
+        "INSERT INTO ty(i,t) SELECT 1,'ok' RETURNING $1",
+        "INSERT INTO ty(i,t) SELECT $1,$1::int RETURNING $1",
+        "INSERT INTO ty(i,t) SELECT 'bad','ok' RETURNING bad",
+        "INSERT INTO ty(i,t) SELECT $1,'a' UNION ALL SELECT 1,'b' RETURNING $1",
+        "INSERT INTO ty(i) SELECT 'abc' UNION ALL SELECT 1",
+        "INSERT INTO ty(i) SELECT 'bad' UNION ALL SELECT '1'",
+        "INSERT INTO ty(i) SELECT 'ok'::text UNION ALL SELECT 'ok'",
+        "INSERT INTO ty(i) SELECT '1' INTERSECT SELECT '2'",
+        "INSERT INTO ty(i) SELECT $1 UNION SELECT 1 RETURNING i,$1",
+        "INSERT INTO ty(i) SELECT 'a' EXCEPT SELECT 'b'",
+        "INSERT INTO ty(i) SELECT 1 UNION SELECT true",
+        "INSERT INTO ty(i) SELECT 1,2 UNION ALL SELECT 3,4",
+        "INSERT INTO ty(t) SELECT 1 UNION ALL SELECT 2",
+        "INSERT INTO ty(i) VALUES (1) UNION ALL SELECT '2'",
+        "INSERT INTO ty(i) VALUES (1),(2) UNION ALL SELECT 3",
+        "INSERT INTO ty(i) SELECT 1 UNION ALL VALUES (2),(3)",
+        "INSERT INTO ty(i) VALUES (1),(2) UNION ALL VALUES (3),(4)",
+        "INSERT INTO ty(i) VALUES ('bad') UNION ALL SELECT 1",
+        "INSERT INTO ty(i) VALUES ('1') UNION ALL SELECT '1'",
+        "INSERT INTO ty(i) SELECT '1' UNION ALL VALUES ('2')",
+        "INSERT INTO ty(i) SELECT 1 UNION ALL VALUES ('bad')",
+        "INSERT INTO ty(t) SELECT 1 UNION ALL VALUES ('2')",
+        "UPDATE ty SET i=now() RETURNING i",
+        "UPDATE ty SET z=1",
+        "DELETE FROM ty WHERE i=$1 RETURNING *",
+        "DELETE FROM ty WHERE i RETURNING 'ok'",
+        "SELECT a.z FROM ty AS a(z)",
+        "SELECT a.* FROM ty AS a(z,z)",
+        "SELECT a.z FROM ty AS a(z,z)",
+        "SELECT a.z FROM ty AS a(z,s,q)",
+        "SELECT a.z FROM ty AS a(z) TABLESAMPLE SYSTEM (10)",
+        "SELECT d::ty FROM (SELECT 1 AS x, 'a'::text AS x) AS d",
+        "SELECT i FROM ty JOIN ty b USING(i)",
+        "SELECT * FROM ty a JOIN ty b USING(i)",
+        "SELECT lefty.i FROM ty lefty JOIN ty righty ON lefty.i=righty.i",
+        "SELECT (SELECT x.i FROM ty x WHERE x.i=ty.i) FROM ty",
+        "WITH x AS (SELECT 2 AS i) UPDATE ty SET i=x.i FROM x RETURNING ty.i",
+    ];
+    assert_eq!(
+        run(
+            "assignment",
+            "CREATE TEMP TABLE ty (i int, t text)",
+            cases.into_iter()
+        ),
+        0
+    );
+}
+
+// PREPARE does not accept utility statements. Inspect the expressions of
+// translated utility statements without creating the objects in Turso.
+#[test]
+#[ignore = "requires PG_DSN"]
+fn definition_expressions() {
+    let pg = connection(LivePg::connect_from_env());
+    pg.query("CREATE TEMP TABLE ty(i int, t text)").unwrap();
+    let s = Snapshot::read(&pg);
+    for (sql, expected) in [
+        (
+            "CREATE TABLE t (i integer DEFAULT '1', t text CHECK(length(t)>0), CHECK(i>0))",
+            vec![23, 16, 16],
+        ),
+        (
+            "ALTER TABLE ty ADD COLUMN v varchar(12) DEFAULT 'v'",
+            vec![1043],
+        ),
+        ("ALTER TABLE ty ADD CHECK (i>0)", vec![16]),
+        (
+            "CREATE TABLE t (i integer, g bigint GENERATED ALWAYS AS (i+1) STORED)",
+            vec![20],
+        ),
+        (
+            "CREATE DOMAIN id AS int DEFAULT '3' CHECK (VALUE>0)",
+            vec![23, 16],
+        ),
+        ("CREATE DOMAIN d AS int[] CHECK (VALUE[1] > 0)", vec![16]),
+        ("CREATE DOMAIN d AS varchar(4) DEFAULT 'test'", vec![1043]),
+        (
+            "CREATE TABLE t (i int, j int GENERATED ALWAYS AS (i+1) STORED, CHECK (j>0))",
+            vec![23, 16],
+        ),
+        (
+            "CREATE POLICY pol ON ty USING (i>0) WITH CHECK (t IS NOT NULL)",
+            vec![16, 16],
+        ),
+    ] {
+        let parsed = PostgreSQLTranslator::new()
+            .translate(&parse(sql).unwrap())
+            .unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        let result = analyze(&pg, &s, &parsed).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        if sql.contains("varchar(4)") {
+            assert_eq!(result.query.clauses[0].ty.modifier.0, 8);
+        }
+        assert_eq!(
+            result
+                .query
+                .clauses
+                .iter()
+                .map(|v| v.ty.id.0)
+                .collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn subqueries_in_definitions() {
+    let pg = connection(LivePg::connect_from_env());
+    pg.query("CREATE TEMP TABLE ty(i int)").unwrap();
+    let s = Snapshot::read(&pg);
+    for sql in [
+        "CREATE TABLE t (a int CHECK (a > (SELECT 1)))",
+        "CREATE TABLE t (a int DEFAULT (SELECT 1))",
+        "CREATE DOMAIN d AS int CHECK (VALUE > (SELECT 1))",
+        "ALTER TABLE ty ADD COLUMN j int DEFAULT (SELECT 1)",
+        "ALTER TABLE ty ADD CHECK (i > (SELECT 1))",
+    ] {
+        // PREPARE rejects the DDL before it checks the expression.
+        pg.query("BEGIN; SET LOCAL search_path = pg_temp").unwrap();
+        let error = pg.query(sql).unwrap_err();
+        pg.query("ROLLBACK").unwrap();
+        assert_eq!(error.sqlstate, "0A000", "{sql}");
+        let stmt = PostgreSQLTranslator::new()
+            .translate(&parse(sql).unwrap())
+            .unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        let result = analyze(&pg, &s, &stmt);
+        assert!(
+            matches!(&result, Err(turso_pg_typing::Error::Rejected(e)) if e.sqlstate() == "0A000"),
+            "{sql}: {result:?}"
+        );
+    }
+}
+
 #[path = "../../../frontend/tests/type_differential/expressions.rs"]
 mod expressions;
 
@@ -462,6 +761,26 @@ fn executable_expressions() {
 
 #[test]
 #[ignore = "requires PG_DSN"]
+fn session_types() {
+    let ddl = "CREATE TEMP TABLE ty(i int);
+               CREATE DOMAIN pg_temp.posint AS int;
+               CREATE TYPE pg_temp.mood AS ENUM ('happy');
+               CREATE TEMP TABLE local_types(x pg_temp.posint, y pg_temp.mood, z pg_temp.mood[])";
+    let sql = [
+        "SELECT x, y, z, x + 1 FROM local_types",
+        "SELECT pg_typeof(x), pg_typeof(y), pg_typeof(z) FROM local_types",
+        "SELECT NULL::pg_temp.posint, NULL::pg_temp.mood",
+        "SELECT ARRAY[y], z[1], coalesce(y, y) FROM local_types",
+        "SELECT y = 'nope' FROM local_types",
+        "SELECT '{happy,nope}'::pg_temp.mood[]",
+        "SELECT 'happy'::pg_temp.mood, '{happy}'::pg_temp.mood[]",
+        "SELECT ARRAY[1,2]::pg_temp.mood",
+    ];
+    assert_eq!(run("session types", ddl, sql.into_iter()), 0);
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
 fn inferred_parameters() {
     let (seed, sql) = expressions::parameterized();
     assert_eq!(
@@ -472,4 +791,12 @@ fn inferred_parameters() {
         ),
         0
     );
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn literal_inputs() {
+    let mut lines = include_str!("literals.cases").lines();
+    let ddl = lines.next().unwrap();
+    assert_eq!(run("literals", ddl, lines), 0);
 }
