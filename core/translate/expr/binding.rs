@@ -1029,7 +1029,7 @@ pub(crate) fn check_sequence_namespace_usage(
         return Ok(());
     };
     if !is_sequence_function(name.as_str())
-        || schema_expr.0 == Some(ast::SchemaExprKind::ColumnDefault)
+        || schema_expr.schema == Some(ast::SchemaExprKind::ColumnDefault)
     {
         return Ok(());
     }
@@ -1112,7 +1112,7 @@ fn bind_call(
         if let Expr::FunctionCall { schema_expr, .. } | Expr::FunctionCallStar { schema_expr, .. } =
             expr
         {
-            *schema_expr = ast::SchemaExprCall(Some(kind));
+            schema_expr.schema = Some(kind);
         }
     }
     let window = error.is_none() && is_window_function_call(expr, resolver);
