@@ -3561,7 +3561,8 @@ impl TargetQualifiers {
                         }
                     }
                 }
-                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _)
+                ast::SelectTable::Table(name, _, _)
+                | ast::SelectTable::TableCall(name, _, _, ..)
                     if !is_cte =>
                 {
                     other_table_has_column |=
@@ -4134,7 +4135,7 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Sub(from_clause, _) => {
                 self.joined_tables(from_clause, outer_target_qualifiers)?;
             }
-            ast::SelectTable::TableCall(_, args, _) => {
+            ast::SelectTable::TableCall(_, args, _, ..) => {
                 for arg in args {
                     self.expr(
                         arg,
@@ -4901,7 +4902,7 @@ impl DropColumnCheck<'_> {
         match select_table {
             ast::SelectTable::Select { select, .. } => self.select(select, &[]),
             ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
-            ast::SelectTable::TableCall(_, args, _) => {
+            ast::SelectTable::TableCall(_, args, _, ..) => {
                 for arg in args {
                     if let Some(bad) = self.expr(arg, &[])? {
                         return Ok(Some(bad));
@@ -4929,7 +4930,7 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::Table(qualified_name, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::TableCall(qualified_name, _, alias) => {
+            ast::SelectTable::TableCall(qualified_name, _, alias, ..) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
             ast::SelectTable::Select { select, .. } => {

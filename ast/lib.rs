@@ -1445,6 +1445,8 @@ pub enum As {
     As(Name),
     /// no `AS`
     Elided(Name), // FIXME Ids
+    /// A FROM alias with an explicit column list.
+    TableColumns { name: Box<Name>, columns: Vec<Name> },
     /// Implicit column name from original SQL text (not serialized to SQL).
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
@@ -1465,6 +1467,7 @@ impl As {
             | As::Elided(name)
             | As::ImplicitColumnName(name)
             | As::ReplacedColumnName(name) => name,
+            As::TableColumns { name, .. } => name,
         }
     }
 
@@ -1488,6 +1491,21 @@ pub struct JoinedSelectTable {
     pub constraint: Option<JoinConstraint>,
 }
 
+/// The arguments of a function source are the calls in ROWS FROM.
+/// A sample takes the method arguments followed by REPEATABLE, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TableSyntax {
+    Functions {
+        definitions: Vec<Vec<(String, Type)>>,
+        ordinality: bool,
+    },
+    Sample {
+        method: Vec<String>,
+        repeatable: bool,
+    },
+}
+
 /// Table or subquery
 // https://sqlite.org/syntax/table-or-subquery.html
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1496,7 +1514,12 @@ pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
     /// table function call
-    TableCall(QualifiedName, Vec<Box<Expr>>, Option<As>),
+    TableCall(
+        QualifiedName,
+        Vec<Box<Expr>>,
+        Option<As>,
+        Option<Box<TableSyntax>>,
+    ),
     /// `SELECT` subquery
     Select {
         select: Select,

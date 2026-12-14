@@ -2404,7 +2404,7 @@ fn visit_select_table<V: AstVisitor>(
         ast::SelectTable::Table(name, _, _) => visitor.table(name),
         ast::SelectTable::Select { select, .. } => visit_select(select, visitor),
         ast::SelectTable::Sub(from_clause, _) => visit_from_clause(from_clause, visitor),
-        ast::SelectTable::TableCall(name, args, _) => {
+        ast::SelectTable::TableCall(name, args, _, ..) => {
             visitor.table_function(name)?;
             for arg in args {
                 visit_expr_with_subqueries(arg, visitor)?;
@@ -2615,7 +2615,7 @@ where
 {
     match select_table {
         ast::SelectTable::Table(..) => {}
-        ast::SelectTable::TableCall(_, args, _) => {
+        ast::SelectTable::TableCall(_, args, _, ..) => {
             for arg in args {
                 rewrite_expression_tree(arg, rewrite_expr)?;
             }

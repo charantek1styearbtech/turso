@@ -2489,7 +2489,7 @@ fn bind_subquery(
             let table = if args.is_empty() {
                 ast::SelectTable::Table(*rhs, None, None)
             } else {
-                ast::SelectTable::TableCall(*rhs, args, None)
+                ast::SelectTable::TableCall(*rhs, args, None, None)
             };
             let select = ast::Select {
                 with: None,

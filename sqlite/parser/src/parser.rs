@@ -3202,7 +3202,7 @@ impl<'a> Parser<'a> {
                     let exprs = self.parse_expr_list()?;
                     eat_expect!(self, TK_RP);
                     let alias = self.parse_as()?;
-                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias)))
+                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias, None)))
                 }
                 _ => {
                     let alias = self.parse_as()?;
@@ -9881,6 +9881,7 @@ mod tests {
                                         Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                     ],
                                     None,
+                                    None,
                                 )),
                                 joins: vec![]
                             }),
@@ -10614,6 +10615,7 @@ mod tests {
                                                 Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                                 Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                             ],
+                                            None,
                                             None,
                                         )),
                                         constraint: None,
