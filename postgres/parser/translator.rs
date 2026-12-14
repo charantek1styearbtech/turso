@@ -136,8 +136,8 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
-    /// The declared type of each parameter, by position.
-    parameter_types: Vec<ast::Type>,
+    /// The declared type of each parameter. None requests inference at that position.
+    parameter_types: Vec<Option<ast::Type>>,
 }
 
 impl PostgreSQLTranslator {
@@ -148,7 +148,7 @@ impl PostgreSQLTranslator {
     /// A translator that gives the parameter `$n` the declared type
     /// `types[n - 1]`, when there is one. Each type is named as the type
     /// registry names it, such as `int4`, not `integer`.
-    pub fn with_parameter_types(mut self, types: Vec<ast::Type>) -> Self {
+    pub fn with_parameter_types(mut self, types: Vec<Option<ast::Type>>) -> Self {
         self.parameter_types = types;
         self
     }
@@ -4494,7 +4494,10 @@ impl PostgreSQLTranslator {
             )
         })?;
 
-        let declared = self.parameter_types.get(param_ref.number as usize - 1);
+        let declared = self
+            .parameter_types
+            .get(param_ref.number as usize - 1)
+            .and_then(Option::as_ref);
         Ok(ast::Expr::Parameter(match declared {
             Some(ty) => ast::Parameter::declared(index, ty.clone()),
             None => ast::Parameter::indexed(index),
@@ -13204,7 +13207,7 @@ mod tests {
         };
         let parsed = crate::parse("SELECT $1, $2, $3").unwrap();
         let translated = PostgreSQLTranslator::new()
-            .with_parameter_types(vec![int4.clone()])
+            .with_parameter_types(vec![None, Some(int4.clone())])
             .translate(&parsed)
             .unwrap();
         let ast::Stmt::Select(select) = translated else {
@@ -13223,7 +13226,7 @@ mod tests {
                 other => panic!("not an expression: {other:?}"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(kinds, vec![Some(int4), None, None]);
+        assert_eq!(kinds, vec![None, Some(int4), None]);
     }
 
     #[test]
