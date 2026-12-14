@@ -1,7 +1,8 @@
 //! Map PostgreSQL names and expressions to the forms that the engine executes.
 use super::{
-    ast, exact_name, is_catalog_table_name, is_information_schema_view, schema_qualifier,
-    ParseError, PostgreSQLTranslator,
+    ast, exact_name, extract_key_columns, is_catalog_table_name, is_information_schema_view,
+    is_pg_catalog, operator_call, schema_qualifier, unqualified_name, ParseError,
+    PostgreSQLTranslator, SQLSTATE_FEATURE_NOT_SUPPORTED,
 };
 use ast::{Expr, SelectTable, Stmt};
 
@@ -352,6 +353,244 @@ impl PostgreSQLTranslator {
                 return Err(ParseError::not_supported(name.as_str()));
             }
         }
+    }
+
+    pub(super) fn translate_binary_expr(
+        &self,
+        a_expr: &pg_query::protobuf::AExpr,
+    ) -> Result<ast::Expr> {
+        let names = extract_key_columns(&a_expr.name)?;
+        if names.is_empty() {
+            return Err(ParseError::internal_error(
+                "Missing operator name".to_string(),
+            ));
+        }
+        let op_name = match unqualified_name(&names, is_pg_catalog) {
+            Some(name) => name.clone(),
+            None => {
+                return Err(ParseError::not_supported(
+                    "an operator qualified with a schema other than pg_catalog",
+                ))
+            }
+        };
+        let op_name = op_name.as_str();
+
+        // Handle unary operators (no left expression)
+        if a_expr.lexpr.is_none() {
+            let rhs = a_expr
+                .rexpr
+                .as_ref()
+                .ok_or_else(|| ParseError::internal_error("Missing right expression"))?;
+            let operand = self.translate_operand(rhs)?;
+            return match op_name {
+                "+" => Ok(ast::Expr::Unary(
+                    ast::UnaryOperator::Positive,
+                    Box::new(operand),
+                )),
+                "-" => Ok(ast::Expr::Unary(
+                    ast::UnaryOperator::Negative,
+                    Box::new(operand),
+                )),
+                "~" => Ok(ast::Expr::Unary(
+                    ast::UnaryOperator::BitwiseNot,
+                    Box::new(operand),
+                )),
+                _ => Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("Unsupported unary operator: {op_name}"),
+                )),
+            };
+        }
+
+        // Translate left and right expressions
+        let left = Box::new(self.translate_operand(a_expr.lexpr.as_ref().unwrap())?);
+
+        let right = if let Some(rexpr) = &a_expr.rexpr {
+            Box::new(self.translate_operand(rexpr)?)
+        } else {
+            return Err(ParseError::internal_error(
+                "Missing right expression".to_string(),
+            ));
+        };
+
+        match op_name {
+            "~*" | "!~*" => {
+                // Adding the case flag here would let text concatenation
+                // convert a non-text pattern before operator resolution.
+                return Ok(operator_call(op_name, op_name, vec![*left, *right]));
+            }
+            "~" | "!~" => {
+                return Ok(ast::Expr::Like {
+                    lhs: left,
+                    not: op_name == "!~",
+                    op: ast::LikeOperator::Regexp,
+                    rhs: right,
+                    escape: None,
+                });
+            }
+            _ => {}
+        }
+
+        // PostgreSQL has these operators only for json and jsonb, so they run
+        // the frontend's functions. SQLite's -> and ->> read a text key such
+        // as '$.a' as a JSON path, take the first of two equal keys, and give
+        // numbers and booleans as SQL values instead of text. SQLite has no
+        // #>, #>>, ?, ?| or ?&.
+        let json_function = match op_name {
+            "->" => Some("jsonb_field"),
+            "->>" => Some("jsonb_field_text"),
+            "#>" => Some("jsonb_extract_path_op"),
+            "#>>" => Some("jsonb_extract_path_text_op"),
+            "?" => Some("jsonb_exists"),
+            "?|" => Some("jsonb_exists_any"),
+            "?&" => Some("jsonb_exists_all"),
+            _ => None,
+        };
+        if let Some(func_name) = json_function {
+            // A generation expression can use only core functions.
+            if self.generation_expression_table.borrow().is_some() {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("a generated column does not support the {op_name} operator"),
+                ));
+            }
+            return Ok(operator_call(op_name, func_name, vec![*left, *right]));
+        }
+
+        // Map PostgreSQL operators to Turso operators
+        let binary_op = match op_name {
+            "=" => ast::Operator::Equals,
+            "!=" | "<>" => ast::Operator::NotEquals,
+            "<" => ast::Operator::Less,
+            "<=" => ast::Operator::LessEquals,
+            ">" => ast::Operator::Greater,
+            ">=" => ast::Operator::GreaterEquals,
+            "+" => ast::Operator::Add,
+            "-" => ast::Operator::Subtract,
+            "*" => ast::Operator::Multiply,
+            "/" => ast::Operator::Divide,
+            "%" => ast::Operator::Modulus,
+            "||" => ast::Operator::Concat,
+            "&" => ast::Operator::BitwiseAnd,
+            "|" => ast::Operator::BitwiseOr,
+            "<<" => ast::Operator::LeftShift,
+            ">>" => ast::Operator::RightShift,
+            "AND" => ast::Operator::And,
+            "OR" => ast::Operator::Or,
+            // PostgreSQL has @> and <@ for arrays and for jsonb, and only the
+            // type of an operand tells which one runs. Only core knows the
+            // types, so core chooses. `a <@ b` is `b @> a`.
+            //
+            // A generation expression can use only core functions, so it
+            // keeps the array function.
+            "@>" | "<@" if self.generation_expression_table.borrow().is_none() => {
+                if op_name == "<@" {
+                    return Ok(operator_call(
+                        op_name,
+                        "array_contains_all",
+                        vec![*left, *right],
+                    ));
+                }
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayContains, right));
+            }
+            "&&" if self.generation_expression_table.borrow().is_none() => {
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayOverlap, right));
+            }
+            "@>" | "<@" | "&&" => {
+                let (func_name, args) = match op_name {
+                    "@>" => ("array_contains_all", vec![left, right]),
+                    "<@" => ("array_contains_all", vec![right, left]), // swap: b contains all of a
+                    "&&" => ("array_overlap", vec![left, right]),
+                    _ => unreachable!(),
+                };
+                return Ok(ast::Expr::FunctionCall {
+                    name: exact_name(func_name),
+                    distinctness: None,
+                    args,
+                    order_by: vec![],
+                    within_group: vec![],
+                    filter_over: ast::FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: Default::default(),
+                });
+            }
+            _ => {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("Unsupported operator: {op_name}"),
+                ));
+            }
+        };
+
+        Ok(ast::Expr::Binary(left, binary_op, right))
+    }
+
+    /// Translate `<lhs> <op> ANY(<array>)` / `<lhs> <op> ALL(<array>)`.
+    /// Only the membership forms are supported: `= ANY` (IN) and `<> ALL`
+    /// (NOT IN); other operators error as not supported. A literal ARRAY[...]
+    /// operand lowers to IN/NOT IN. Any other operand (bound parameter, column,
+    /// expression) lowers to array_contains(array, elem). `= ANY(<subquery>)`
+    /// parses as a SubLink and lowers to InSelect, so it never reaches here.
+    pub(super) fn translate_any_all_expr(
+        &self,
+        a_expr: &pg_query::protobuf::AExpr,
+        is_all: bool,
+    ) -> Result<ast::Expr> {
+        let kw = if is_all { "ALL" } else { "ANY" };
+        let names = extract_key_columns(&a_expr.name)?;
+        if names.is_empty() {
+            return Err(ParseError::internal_error(format!(
+                "{kw}: missing operator name"
+            )));
+        }
+        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
+            return Err(ParseError::not_supported(
+                "an operator qualified with a schema other than pg_catalog",
+            ));
+        };
+
+        // The PG lexer rewrites != to <>.
+        let not = match (op_name.as_str(), is_all) {
+            ("=", false) => false,
+            ("<>", true) => true,
+            _ => {
+                let hint = if is_all {
+                    "Write NOT EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE (expr op x) IS NOT TRUE). It returns false where ALL returns NULL, so the result differs under NOT and in a select list."
+                } else {
+                    "Write EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE expr op x). It returns false where ANY returns NULL, so the result differs under NOT and in a select list."
+                };
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{op_name} {kw} (array) is not supported"),
+                )
+                .with_hint(hint));
+            }
+        };
+
+        let lhs_node = a_expr
+            .lexpr
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing lhs")))?;
+        let rhs_node = a_expr
+            .rexpr
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
+        let lhs = self.translate_operand(lhs_node)?;
+
+        let array = self.translate_expr(rhs_node)?;
+        // A stored expression does not go through statement lowering.
+        // Else keep the operator until the typer has selected its row.
+        if not && self.translating_table_definition.get() {
+            let call = operator_call("=", "array_contains", vec![array, lhs]);
+            return Ok(ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call)));
+        }
+        Ok(operator_call(
+            op_name.as_str(),
+            "array_contains",
+            vec![array, lhs],
+        ))
     }
 }
 
