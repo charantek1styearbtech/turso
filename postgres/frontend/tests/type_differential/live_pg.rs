@@ -47,20 +47,33 @@ impl LivePg {
         Ok(rows)
     }
 
-    fn scalar(&self, sql: &str) -> Result<Option<String>, ServerError> {
-        let rows = self.query(sql)?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|row| row.into_iter().next().flatten()))
-    }
-}
-
-impl LivePg {
-    /// What `format_type(type_id, NULL)` returns.
-    pub fn format_type(&self, type_id: i64) -> Option<String> {
-        self.scalar(&format!("SELECT format_type({type_id}, NULL)"))
-            .ok()?
+    /// Return SELECT output OIDs and the inferred parameter OIDs, or the server error.
+    pub fn describe(&self, sql: &str) -> Result<(Vec<u32>, Vec<u32>), ServerError> {
+        if let Err(err) = self.query(&format!("PREPARE type_columns AS {sql}")) {
+            assert_eq!(err.sqlstate.len(), 5);
+            assert!(!matches!(&err.sqlstate[..2], "08" | "53" | "57"), "{err:?}");
+            return Err(err);
+        }
+        let rows = self
+            .query(
+                "SELECT ARRAY(SELECT t::oid FROM unnest(result_types) t)::text,
+                               ARRAY(SELECT t::oid FROM unnest(parameter_types) t)::text
+                        FROM pg_prepared_statements WHERE name='type_columns'",
+            )
+            .unwrap();
+        self.query("DEALLOCATE type_columns").unwrap();
+        assert_eq!(rows.len(), 1);
+        let ids = |i: usize| {
+            rows[0][i]
+                .as_ref()
+                .unwrap()
+                .trim_matches(['{', '}'])
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().unwrap())
+                .collect()
+        };
+        Ok((ids(0), ids(1)))
     }
 }
 

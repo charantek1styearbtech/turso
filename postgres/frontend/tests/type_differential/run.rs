@@ -6,17 +6,16 @@ use crate::live_pg::ServerError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// The PostgreSQL type that tursopg gives the column.
-    Type(String),
-    /// tursopg gives the column no PostgreSQL type. Holds its type name.
-    NoType(String),
+    Type(u32),
     /// The error of the statement.
-    Error(String),
-    /// The PostgreSQL typer can't type the statement. Holds the reason.
-    Refused(String),
+    Error {
+        sqlstate: &'static str,
+        message: String,
+    },
 }
 
 pub enum Expected {
-    Value(String),
+    Value(u32),
     Error(ServerError),
     Skip(String),
 }
@@ -75,7 +74,6 @@ pub struct Run {
     wrong_types: Vec<String>,
     gaps: Vec<String>,
     kinds: BTreeMap<&'static str, usize>,
-    refused: BTreeMap<String, usize>,
 }
 
 impl Run {
@@ -108,16 +106,9 @@ impl Run {
             wrong_types: Vec::new(),
             gaps: Vec::new(),
             kinds: BTreeMap::new(),
-            refused: BTreeMap::new(),
         }
     }
 
-    /// Compares PostgreSQL's answer with tursopg's. Both failing counts as
-    /// agreement; the SQLSTATEs are not compared. A refusal of the typer is
-    /// counted by its reason, also where PostgreSQL fails, because the typer
-    /// doesn't raise PostgreSQL's error. A PostgreSQL type that tursopg gives
-    /// and PostgreSQL does not is a wrong type. Any other difference is a gap
-    /// of tursopg.
     pub fn compare(&mut self, input: &str, expected: Expected, actual: Answer) {
         self.distinct.insert(input.to_string());
         let gap = match (&expected, &actual) {
@@ -125,22 +116,19 @@ impl Run {
                 *self.skipped.entry(why.clone()).or_insert(0) += 1;
                 return;
             }
-            (_, Answer::Refused(reason)) => {
-                *self.refused.entry(reason.clone()).or_insert(0) += 1;
-                return;
-            }
             (Expected::Value(expected), Answer::Type(actual)) if expected == actual => {
                 self.same_type += 1;
                 return;
             }
-            (Expected::Error(_), Answer::Error(_)) => {
+            (Expected::Error(expected), Answer::Error { sqlstate, .. })
+                if expected.sqlstate == *sqlstate =>
+            {
                 self.both_fail += 1;
                 return;
             }
             (Expected::Value(_) | Expected::Error(_), Answer::Type(_)) => None,
-            (Expected::Value(_), Answer::NoType(_)) => Some("tursopg has no PostgreSQL type"),
-            (Expected::Value(_), Answer::Error(_)) => Some("only tursopg fails"),
-            (Expected::Error(_), Answer::NoType(_)) => Some("only PostgreSQL fails"),
+            (Expected::Error(_), Answer::Error { .. }) => Some("different SQLSTATE"),
+            (Expected::Value(_), Answer::Error { .. }) => Some("only tursopg fails"),
         };
         let expected = match expected {
             Expected::Value(value) => format!("{value:?}"),
@@ -159,29 +147,17 @@ impl Run {
 
     pub fn finish(self) {
         println!(
-            "cases: {}, same type: {}, both fail: {}, refused: {}, left out: {}, gaps: {}, \
+            "cases: {}, same type: {}, same SQLSTATE: {}, left out: {}, gaps: {}, \
              wrong types: {}",
             self.cases,
             self.same_type,
             self.both_fail,
-            self.refused.values().sum::<usize>(),
             self.skipped.values().sum::<usize>(),
             self.gaps.len(),
             self.wrong_types.len()
         );
         println!("distinct inputs: {}", self.distinct.len());
         println!("gaps by kind: {:?}", self.kinds);
-        let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
-        for (reason, count) in &self.refused {
-            let kind = reason.split([' ', '(', '{']).next().unwrap_or(reason);
-            *by_kind.entry(kind).or_insert(0) += count;
-        }
-        println!("refused by kind: {by_kind:?}");
-        let mut reasons: Vec<_> = self.refused.iter().collect();
-        reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        for (reason, count) in reasons.iter().take(20) {
-            println!("refused {count}: {reason}");
-        }
         println!("left out by reason: {:?}", self.skipped);
         let show: usize = std::env::var("SHOW_GAPS")
             .ok()
@@ -193,10 +169,36 @@ impl Run {
         for wrong in &self.wrong_types {
             println!("wrong type: {wrong}");
         }
+        if std::env::var_os("STRICT_REPLAY").is_some() {
+            assert_eq!(
+                self.same_type + self.both_fail,
+                self.cases,
+                "strict comparison"
+            );
+        }
         assert!(
             self.wrong_types.is_empty(),
             "{} wrong types",
             self.wrong_types.len()
         );
     }
+}
+
+#[test]
+fn mismatched_rejections_are_gaps() {
+    let mut run = Run::from_env("type_differential");
+    let error = ServerError {
+        sqlstate: "42883".into(),
+        message: "unknown function".into(),
+    };
+    run.compare(
+        "SELECT f()",
+        Expected::Error(error),
+        Answer::Error {
+            sqlstate: "42703",
+            message: "missing column".into(),
+        },
+    );
+    assert_eq!(run.both_fail, 0);
+    assert_eq!(run.gaps.len(), 1);
 }
