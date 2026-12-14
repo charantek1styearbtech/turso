@@ -134,6 +134,7 @@ pub fn translate(
     program.prologue();
     let qualifiers = connection.qualifiers(schema);
     let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
+    resolver.trigger_bodies.compile_for(&connection, &program);
 
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
@@ -454,7 +455,15 @@ pub fn translate_inner(
             std::mem::take(&mut resolver.in_subquery_column_types),
         )
     });
-    let result = translate_statement(stmt, resolver, program, connection, input, root);
+    // A trigger body that the statement fires is a program one level deeper.
+    // The closure borrows the resolver, so the call goes through a clone of
+    // the bodies, which the resolver shares.
+    let trigger_bodies = resolver.trigger_bodies.clone();
+    let result = trigger_bodies.with_program_depth(
+        program.subprogram_depth(),
+        #[inline(always)]
+        || translate_statement(stmt, resolver, program, connection, input, root),
+    );
     if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
         resolver.row_value_subqueries = row_value_subqueries;
         resolver.in_subquery_column_types = in_subquery_column_types;

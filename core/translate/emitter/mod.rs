@@ -40,6 +40,7 @@ use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::ColumnMask;
+use crate::translate::trigger_exec::TriggerBodies;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -181,6 +182,9 @@ pub struct Resolver<'a> {
     /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
     /// that its own action program is already being built.
     pub(super) fk_action_compile_stack: FkActionCompileStack,
+    /// The trigger bodies that the statement compiles. Forks share them,
+    /// because they compile parts of the same statement.
+    pub(super) trigger_bodies: TriggerBodies,
     /// Number of queries that the planner plans one inside the other: subqueries,
     /// the bodies of CTEs and views, and the subquery of each window. Forks
     /// share it, because they plan parts of the same statement.
@@ -446,6 +450,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fk_action_compile_stack: FkActionCompileStack::default(),
+            trigger_bodies: TriggerBodies::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
             required_permissions: RequiredPermissions::default(),
@@ -500,6 +505,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            trigger_bodies: self.trigger_bodies.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
@@ -524,6 +530,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            trigger_bodies: self.trigger_bodies.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),

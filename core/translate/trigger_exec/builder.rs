@@ -32,7 +32,7 @@ use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
-use super::{new_row_column, TriggerContext, TriggerRow};
+use super::{new_row_column, BodySettings, TriggerContext, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. Each `append_` call adds
 /// code after the code that is already there, so the order of the calls is
@@ -63,14 +63,14 @@ pub(super) struct TriggerBodyBuilder<'a> {
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
-    /// Starts the body of `trigger`, which `program` fires for the rows of
-    /// `ctx`. `depth` is the nesting level of the body. The body finds an
-    /// unqualified table in `namespace`, the namespace of the table of the
-    /// trigger, or in the temp database for a temp trigger.
+    /// Starts the body of `trigger`, which a statement fires for the rows of
+    /// `ctx`, with the `settings` of the program of the statement. `depth` is
+    /// the nesting level of the body. The body finds an unqualified table in
+    /// `namespace`, the namespace of the table of the trigger, or in the temp
+    /// database for a temp trigger.
     pub(super) fn new(
         resolver: &Resolver<'a>,
-        connection: &'a Arc<Connection>,
-        program: &ProgramBuilder,
+        settings: &'a BodySettings,
         trigger: &'a Arc<Trigger>,
         ctx: &'a TriggerContext,
         namespace: NamespaceRef,
@@ -108,16 +108,16 @@ impl<'a> TriggerBodyBuilder<'a> {
         // new_program_builder makes the large builder in its own stack frame,
         // and not in the frame of this function.
         let mut body_program = new_program_builder(
-            connection,
+            &settings.connection,
             StatementAllocationSite::TriggerProgramBuilder,
             || {
                 ProgramBuilder::new_for_trigger(
                     QueryMode::Normal,
-                    program.ident_rules(),
-                    program.capture_data_changes_info().clone(),
+                    settings.ident_rules,
+                    settings.capture_data_changes_info.clone(),
                     ProgramBuilderOpts::new(1, 32, 2),
                     trigger.clone(),
-                    program.is_mvcc_enabled(),
+                    settings.mvcc_enabled,
                     depth,
                 )
             },
@@ -131,7 +131,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(Box::new(Self {
             program: body_program,
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
-            connection,
+            connection: &settings.connection,
             trigger,
             table,
             column_types: column_custom_type_names(
