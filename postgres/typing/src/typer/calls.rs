@@ -253,7 +253,7 @@ impl Typer<'_> {
         if set
             && matches!(
                 self.expr_context,
-                ExprContext::Scalar | ExprContext::Having
+                ExprContext::Scalar | ExprContext::Having | ExprContext::Values
             )
         {
             return Err(reject(

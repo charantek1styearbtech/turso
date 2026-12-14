@@ -433,6 +433,21 @@ impl Typer<'_> {
             Some(Syntax::Row) => self.node(Kind::Row, RECORDOID, self.expression_list(args)?),
             Some(Syntax::Json(j)) => self.json(j, self.list(args)?),
             Some(Syntax::JsonValue(format)) => self.json_value(*format, self.typed(&args[0])?),
+            Some(Syntax::GroupingSet(_)) => unreachable!("grouping set outside GROUP BY"),
+            Some(Syntax::Grouping) => {
+                if args.len() > 31 {
+                    return Err(reject("54023", "GROUPING argument count"));
+                }
+                let inputs = self.list(args)?;
+                if inputs.iter().any(TypedExpr::has_set) {
+                    return Err(reject("0A000", "set in GROUPING"));
+                }
+                if inputs.iter().any(TypedExpr::has_window) {
+                    return Err(reject("42803", "window in GROUPING"));
+                }
+                let aggregate_level = Self::aggregate_level(&inputs, 0)?;
+                self.node(Kind::Grouping { aggregate_level }, 23, inputs)
+            }
             Some(Syntax::ExpandRow) => Err(reject("0A000", "star in scalar expression")),
             Some(Syntax::Subscripts { slice, dimensions }) => self.subscript(
                 self.typed(&args[0])?,
