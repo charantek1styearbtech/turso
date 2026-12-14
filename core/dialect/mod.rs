@@ -26,6 +26,7 @@ mod typing;
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
+pub use crate::translate::expr::SubqueryBinder;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
@@ -40,7 +41,10 @@ pub use catalog::{
 pub use checks::DialectChecks;
 #[doc(hidden)]
 pub use typing::__delegate_DialectTyping;
-pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
+pub use typing::{
+    BoundColumns, DialectTyping, FunctionInfo, StatementTypes, StatementTyping, SubqueryOrigin,
+    Untyped, Volatility,
+};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{

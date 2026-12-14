@@ -1,6 +1,6 @@
 //! How a dialect types expressions.
 
-use super::CastContext;
+use super::{CastContext, SubqueryBinder};
 use crate::{ast, Result};
 
 /// How a dialect types expressions with its own types.
@@ -11,6 +11,12 @@ use crate::{ast, Result};
 /// A dialect returns its implementation from [super::Dialect::typing].
 #[turso_macros::delegatable(module = crate::dialect)]
 pub trait DialectTyping {
+    /// State shared by all expressions of one statement, including its subqueries.
+    fn begin_statement(
+        &self,
+        connection: &std::sync::Arc<crate::Connection>,
+        statement: &ast::Stmt,
+    ) -> Result<Option<Box<dyn StatementTyping>>>;
     /// Replaces parts of the bound expression `expr` with typed nodes. The
     /// engine runs typed nodes as they are, and the rest by its own rules.
     /// `expr` can hold typed nodes that an earlier call of this method wrote,
@@ -104,4 +110,106 @@ pub enum Untyped {
     /// A value stored in a column, when the value or the column has no
     /// dialect type.
     Assignment,
+}
+
+/// Type decisions made while core binds a statement.
+#[derive(Debug, Clone, Default)]
+pub struct StatementTypes {
+    pub results: Vec<ast::DialectType>,
+    pub parameters: Vec<u32>,
+}
+
+pub use crate::translate::plan::SubqueryOrigin;
+
+/// The binder supplies the same table ids, column numbers and subquery ids
+/// that the plan reads. The dialect only has to resolve their types.
+pub trait StatementTyping {
+    fn insert_columns(
+        &self,
+        table: &crate::schema::Table,
+        columns: &[&crate::schema::Column],
+    ) -> Result<()>;
+    fn update_column(
+        &self,
+        table: &crate::schema::Table,
+        index: usize,
+        duplicate: bool,
+        default: bool,
+    ) -> Result<()>;
+    fn start_query(&self, compound: bool, insert: bool);
+    fn start_arm(&self, select: &ast::OneSelect, order_by: &[ast::SortedColumn]);
+    fn finish_arm(
+        &self,
+        names: Vec<String>,
+        sources: &[(ast::TableInternalId, &str, &str)],
+    ) -> Result<Vec<ast::DialectType>>;
+    fn combine(&self, operator: ast::CompoundOperator) -> Result<()>;
+    fn finish_query(&self) -> Result<Vec<ast::DialectType>>;
+    fn group_names(&self, expr: &ast::Expr) -> bool;
+    fn expanded_fields(&self) -> Vec<(String, ast::DialectType)>;
+    fn values_row(&self) -> Result<()>;
+    fn sort_operand<'a>(&self, expr: &'a ast::Expr) -> &'a ast::Expr;
+    fn derived_sample(&self) -> Result<()>;
+    fn table_namespace(&self, id: ast::TableInternalId, name: &str) -> bool;
+    fn group_target(&self, index: usize) -> Result<()>;
+    fn lower_limit(&self, value: &mut ast::Expr, offset: bool);
+    fn recursive(&self, id: ast::TableInternalId, operator: ast::CompoundOperator) -> Result<()>;
+    fn subquery(&self, id: ast::TableInternalId, exists: bool);
+    fn copy_subquery(&self, source: ast::TableInternalId, target: ast::TableInternalId);
+    fn record_source(
+        &self,
+        id: ast::TableInternalId,
+        table: &crate::schema::Table,
+        recursive: bool,
+    ) -> Result<()>;
+    fn expression_columns(&self, expr: &ast::Expr, context: &dyn BoundColumns) -> Result<()>;
+    fn expression(
+        &self,
+        expr: &mut ast::Expr,
+        place: SubqueryOrigin,
+        insert_value: bool,
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()>;
+    /// Resolve the OVER clauses of a bound expression after LIMIT.
+    fn window_definitions(
+        &self,
+        expr: &mut ast::Expr,
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()>;
+    fn finish(&self) -> Result<StatementTypes>;
+    fn analysis_only(&self) -> bool;
+    /// Save an execution failure until the enclosing query has a type.
+    fn execution_error(&self, error: crate::LimboError) -> Result<()>;
+    /// Whether a query must stop before planning its execution.
+    fn skip_execution(&self) -> bool;
+    fn relation(&self, name: &ast::QualifiedName) -> Result<Vec<String>>;
+    fn table_function(
+        &self,
+        id: ast::TableInternalId,
+        table: &crate::schema::Table,
+        args: &mut [Box<ast::Expr>],
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()>;
+    fn table_source(
+        &self,
+        id: ast::TableInternalId,
+        alias: Option<&ast::As>,
+        name: &ast::QualifiedName,
+        syntax: Option<&ast::TableSyntax>,
+        args: &mut [Box<ast::Expr>],
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<(String, Vec<String>)>;
+    fn query_depth(&self) -> usize;
+    fn binding_error(&self, depth: usize, subquery: bool, error: crate::LimboError) -> ast::Expr;
+    fn check_order(&self, expr: &ast::Expr) -> Result<()>;
+    fn invalid_compound_order(&self, expr: &ast::Expr) -> Result<()>;
+    /// Whether two result columns refer to the same analyzed expression.
+    fn same_target(&self, left: usize, right: usize) -> bool;
+    fn order_target(&self, index: usize, expr: &ast::Expr) -> Result<()>;
+    fn output_name(&self, expr: &ast::Expr) -> Option<String>;
+}
+
+pub trait BoundColumns: ast::TypingContext {
+    fn join_type(&self, id: ast::TableInternalId) -> Option<ast::JoinType>;
+    fn source(&self, id: ast::TableInternalId) -> Option<(&crate::schema::Table, usize)>;
 }

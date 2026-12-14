@@ -782,6 +782,7 @@ fn build_update_from_select(
             alias: Some(format!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });

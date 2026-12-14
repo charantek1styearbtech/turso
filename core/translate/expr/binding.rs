@@ -621,6 +621,67 @@ fn bind_names(
     bind_for_execution(binding, top_level_expr, scope, resolver)
 }
 
+/// A dialect asks core to bind a subquery when it reaches the operand.
+/// Restore the planned operands before a rewrite can move their parent.
+pub struct SubqueryBinder<'a> {
+    pending: std::cell::RefCell<&'a mut Vec<(ast::TableInternalId, Expr)>>,
+    plan: std::cell::RefCell<&'a mut dyn FnMut(&mut Expr, ast::TableInternalId) -> Result<()>>,
+}
+
+impl SubqueryBinder<'_> {
+    pub fn bind(&self, id: ast::TableInternalId) -> Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        let (_, operand) = pending.iter_mut().find(|(key, _)| *key == id).unwrap();
+        self.plan.borrow_mut()(operand, id)
+    }
+
+    pub fn restore(&self, expr: &mut Expr) -> Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        walk_expr_mut(expr, &mut |node| {
+            if let Expr::SubqueryResult { subquery_id, .. } = node {
+                if let Some(i) = pending.iter().position(|(id, _)| id == subquery_id) {
+                    // Window keys wait until after LIMIT. Restore their
+                    // SELECTs for the pass that plans those subqueries.
+                    *node = pending.swap_remove(i).1;
+                }
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+}
+
+fn with_subqueries<T>(
+    binding: &mut NameBinding<'_, '_, '_>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    pending: &mut Vec<(ast::TableInternalId, Expr)>,
+    analyze: impl FnOnce(Option<&SubqueryBinder<'_>>) -> Result<T>,
+) -> Result<T> {
+    if pending.is_empty() {
+        return analyze(None);
+    }
+    let mut plan = |operand: &mut Expr, id| {
+        let (program, connection) = binding.planning.as_mut().unwrap();
+        bind_subquery(
+            operand,
+            binding.tables.as_deref_mut(),
+            scope,
+            resolver,
+            program,
+            connection,
+            id,
+        )?;
+        Ok(())
+    };
+    let result = analyze(Some(&SubqueryBinder {
+        pending: std::cell::RefCell::new(pending),
+        plan: std::cell::RefCell::new(&mut plan),
+    }))?;
+    assert!(pending.is_empty());
+    Ok(result)
+}
+
 fn bind_for_execution(
     mut binding: NameBinding<'_, '_, '_>,
     top_level_expr: &mut ast::Expr,
@@ -741,9 +802,37 @@ fn choose_sql_functions(
 
 /// What the dialect reads from the engine when it types an expression that
 /// [bind_names] bound.
-struct BoundNames<'a, 'r> {
+pub(crate) struct BoundNames<'a, 'r> {
     tables: Option<&'a TableReferences>,
     resolver: &'a Resolver<'r>,
+}
+
+impl crate::dialect::BoundColumns for BoundNames<'_, '_> {
+    fn join_type(&self, id: ast::TableInternalId) -> Option<ast::JoinType> {
+        use crate::translate::plan::JoinType;
+        let join = self
+            .tables?
+            .find_joined_table_by_internal_id(id)?
+            .join_info
+            .as_ref()?;
+        Some(match join.join_type {
+            JoinType::Inner => ast::JoinType::INNER,
+            JoinType::LeftOuter => ast::JoinType::LEFT,
+            JoinType::RightOuter => ast::JoinType::RIGHT,
+            JoinType::FullOuter => ast::JoinType::LEFT | ast::JoinType::RIGHT,
+            _ => return None,
+        })
+    }
+    fn source(&self, id: ast::TableInternalId) -> Option<(&Table, usize)> {
+        let tables = self.tables?;
+        let (outer, table) = tables.find_table_by_internal_id(id)?;
+        let depth = if outer {
+            tables.find_outer_query_ref_by_internal_id(id)?.scope_depth + 1
+        } else {
+            0
+        };
+        Some((table, depth))
+    }
 }
 
 impl ast::TypingContext for BoundNames<'_, '_> {
@@ -1479,6 +1568,7 @@ fn bind_node(
             let Some((program, connection)) = planning.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
+            let id = program.table_reference_counter.next();
             bind_subquery(
                 expr,
                 referenced_tables.as_deref_mut(),
@@ -1486,6 +1576,7 @@ fn bind_node(
                 resolver,
                 program,
                 connection,
+                id,
             )?;
         }
         Expr::Id(_) => {
@@ -2453,11 +2544,11 @@ fn bind_subquery(
     resolver: &Resolver<'_>,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    subquery_id: ast::TableInternalId,
 ) -> Result<()> {
     let query = scope
         .query
         .expect("a clause that binds subqueries belongs to a query");
-    let subquery_id = program.table_reference_counter.next();
     // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
     // queries around it.
     let outer_query_refs = match referenced_tables.as_deref() {
