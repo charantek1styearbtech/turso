@@ -49,7 +49,7 @@ mod typing;
 mod typing_hook;
 mod unnest;
 
-pub use catalog::{PostgresDialect, TypingMode};
+pub use catalog::{user_type, PostgresDialect, TypingMode, UserTypeKind};
 pub use copy::CopyTextEncoder;
 pub use error::{sql_parse_error, sqlstate_error, Error, ErrorReport, Result};
 pub use open::{open_database_async, OpenDatabaseState};

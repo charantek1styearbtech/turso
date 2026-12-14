@@ -40,7 +40,9 @@ use pgwire::api::{
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Sync as PgSync};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Describe, Execute, Parse, ParseComplete, Sync as PgSync,
+};
 use pgwire::messages::response::{
     EmptyQueryResponse, ErrorResponse, ReadyForQuery, TransactionStatus,
 };
@@ -387,6 +389,40 @@ impl ExtendedQueryHandler for TursoPgHandler {
     type Statement = String;
     type QueryParser = TimedQueryParser;
 
+    // pgwire maps an OID outside its built-in table to None. Only a zero
+    // in Parse requests inference. Resolve other OIDs in this session.
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let mut types = Vec::with_capacity(message.type_oids.len());
+        for oid in message.type_oids {
+            if oid == 0 {
+                types.push(None);
+                continue;
+            }
+            match wire_type(self.conn.inner(), oid) {
+                Ok(ty) => types.push(Some(ty)),
+                Err(error) => return finish_query(client, Err(error), true, &self.conn).await,
+            }
+        }
+        let sql = self
+            .query_parser
+            .parse_sql(client, &message.query, &types)
+            .await?;
+        let name = message.name.unwrap_or_else(|| DEFAULT_NAME.to_owned());
+        client
+            .portal_store()
+            .put_statement(Arc::new(StoredStatement::new(name, sql, types)));
+        client
+            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+            .await?;
+        Ok(())
+    }
+
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -502,7 +538,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
             .parameter_types()
             .iter()
             .copied()
-            .map(wire_type)
+            .map(|oid| wire_type(stmt.connection(), oid))
             .collect::<PgWireResult<Vec<_>>>()?;
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
         Ok(DescribeStatementResponse::new(param_types, fields))
@@ -656,8 +692,8 @@ fn build_field_info(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult
     (0..stmt.num_columns())
         .map(|i| {
             let name = stmt.get_column_name(i).into_owned();
-            let pg_type = match stmt.result_type(i) {
-                Some(ty) => wire_type(ty.id.0)?,
+            let mut pg_type = match stmt.result_type(i) {
+                Some(ty) => wire_type(stmt.connection(), ty.id.0)?,
                 None => {
                     return Err(wire_error(
                         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -665,6 +701,11 @@ fn build_field_info(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult
                     ))
                 }
             };
+            // RowDescription uses the base type of a domain. Parameters
+            // and array elements keep the domain OID.
+            while let postgres_types::Kind::Domain(base) = pg_type.kind() {
+                pg_type = base.clone();
+            }
             if !binary[i] {
                 return Ok(FieldInfo::new(name, None, None, pg_type, FieldFormat::Text));
             }
@@ -763,13 +804,25 @@ impl BinaryEncoding {
     }
 }
 
-fn wire_type(oid: u32) -> PgWireResult<Type> {
-    Type::from_oid(oid).ok_or_else(|| {
+fn wire_type(conn: &turso_core::Connection, oid: u32) -> PgWireResult<Type> {
+    use postgres_types::Kind;
+    use turso_pg::UserTypeKind;
+
+    if let Some(ty) = Type::from_oid(oid) {
+        return Ok(ty);
+    }
+    let (schema, name, kind) = turso_pg::user_type(conn, oid).ok_or_else(|| {
         wire_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("unsupported wire type {oid}"),
         )
-    })
+    })?;
+    let kind = match kind {
+        UserTypeKind::Enum(labels) => Kind::Enum(labels),
+        UserTypeKind::Domain(base) => Kind::Domain(wire_type(conn, base)?),
+        UserTypeKind::Array(element) => Kind::Array(wire_type(conn, element)?),
+    };
+    Ok(Type::new(name, oid, kind, schema))
 }
 
 /// Execute a query that returns rows and build a Query response.
@@ -928,7 +981,7 @@ fn bind_portal_parameters(
                 format!("no parameter ${}", i + 1),
             )
         })?;
-        let pg_type = wire_type(*oid)?;
+        let pg_type = wire_type(&connection, *oid)?;
         let value = match bytes {
             None => Value::Null,
             Some(bytes) => {
@@ -2590,9 +2643,78 @@ mod tests {
     }
 
     #[test]
-    fn describe_uses_analyzed_types() {
+    fn wire_types_match_the_builtin_catalog() {
+        let conn = memory_connection();
+        let mut stmt = conn.prepare("SELECT oid, typname FROM pg_type").unwrap();
+        let types = stmt.run_collect_rows().unwrap();
+        assert!(!types.is_empty());
+        for row in types {
+            let oid = u32::try_from(row[0].as_int().unwrap()).unwrap();
+            let ty = wire_type(conn.inner(), oid).unwrap();
+            assert_eq!(ty.oid(), oid);
+            assert_eq!(ty.name(), row[1].to_string(), "OID {oid}");
+        }
+    }
+
+    #[test]
+    fn describe_enums_and_their_arrays_by_catalog_oid() {
+        let (_client, conn) = copy_test_client();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad','ok')")
+            .unwrap();
+        conn.execute("CREATE TABLE local_types (m mood, a mood[])")
+            .unwrap();
+        let stmt = conn.prepare("SELECT * FROM local_types").unwrap();
+        let fields = build_field_info(&stmt, &Format::UnifiedText).unwrap();
+        for (i, name) in ["mood", "_mood"].iter().enumerate() {
+            let ty = fields[i].datatype();
+            assert_eq!(ty.oid(), stmt.result_type(i).unwrap().id.0);
+            assert_eq!(ty.name(), *name);
+            assert_eq!(ty.schema(), "public");
+        }
+    }
+
+    #[test]
+    fn describe_domain_results_by_their_base_type() {
+        let (_client, conn) = copy_test_client();
+        conn.execute("CREATE DOMAIN posint AS int").unwrap();
+        conn.execute("CREATE DOMAIN nested AS posint").unwrap();
+        conn.execute("CREATE TABLE t (x posint, y nested)").unwrap();
+        let stmt = conn.prepare("SELECT x, y FROM t").unwrap();
+        let fields = build_field_info(&stmt, &Format::UnifiedText).unwrap();
+        for (i, field) in fields.iter().enumerate() {
+            assert_ne!(stmt.result_type(i).unwrap().id.0, Type::INT4.oid());
+            assert_eq!(field.datatype(), &Type::INT4);
+        }
+    }
+
+    #[test]
+    fn parse_refuses_an_unknown_parameter_oid() {
         let (mut client, _conn) = copy_test_client();
+        let mut parse = b"\0SELECT $1\0\0\x01".to_vec();
+        parse.extend_from_slice(&u32::MAX.to_be_bytes());
+        client.write_message(b'P', &parse).unwrap();
+        let events = sync_and_read(&mut client);
+        assert_eq!(
+            error_sqlstate(&events),
+            Some(SQLSTATE_FEATURE_NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn describe_uses_analyzed_types() {
+        let (mut client, conn) = copy_test_client();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad','ok')")
+            .unwrap();
+        conn.execute("CREATE DOMAIN posint AS int").unwrap();
+        let mut types = conn
+            .prepare("SELECT oid FROM pg_type WHERE typname IN ('mood', 'posint') ORDER BY typname")
+            .unwrap();
+        let rows = types.run_collect_rows().unwrap();
+        let mood = u32::try_from(rows[0][0].as_int().unwrap()).unwrap();
+        let posint = u32::try_from(rows[1][0].as_int().unwrap()).unwrap();
         for (sql, declared, inferred, result) in [
+            ("SELECT $1", &[mood][..], &[mood][..], mood),
+            ("SELECT $1", &[posint], &[posint], Type::INT4.oid()),
             ("SELECT $1 + 1, $2", &[0, 20][..], &[23u32, 20][..], 23),
             ("SELECT $1 + 1", &[], &[23], 23),
             ("SELECT $1 + 1", &[0u32], &[23], 23),
