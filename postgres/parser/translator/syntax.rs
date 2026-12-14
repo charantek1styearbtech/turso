@@ -5,8 +5,34 @@ use super::{
 };
 use pg_query::protobuf::{self as pg, node::Node};
 
-use ast::{CallSyntax as Syntax, JsonKind};
+use ast::{CallSyntax as Syntax, JsonConstructor, JsonKind, JsonOutput};
 impl PostgreSQLTranslator {
+    pub(super) fn json_object(
+        &self,
+        o: &pg::JsonObjectConstructor,
+    ) -> Result<ast::Expr, ParseError> {
+        let mut args = vec![];
+        for kv in &o.exprs {
+            let Some(Node::JsonKeyValue(pair)) = &kv.node else {
+                unreachable!("expected JSON key and value")
+            };
+            args.push(self.translate_expr(pair.key.as_ref().expect("JSON key"))?);
+            args.push(self.json_value(pair.value.as_ref().unwrap())?);
+        }
+        self.json_constructor(JsonKind::Object, o.output.as_ref(), args)
+    }
+    pub(super) fn json_array(&self, a: &pg::JsonArrayConstructor) -> Result<ast::Expr, ParseError> {
+        self.json_constructor(
+            JsonKind::Array,
+            a.output.as_ref(),
+            self.arguments(&a.exprs)?,
+        )
+    }
+
+    pub(super) fn arguments(&self, items: &[pg::Node]) -> Result<Vec<ast::Expr>, ParseError> {
+        items.iter().map(|n| self.translate_expr(n)).collect()
+    }
+
     pub(super) fn translate_indirection(
         &self,
         ind: &pg::AIndirection,
@@ -72,6 +98,34 @@ impl PostgreSQLTranslator {
         Ok(base)
     }
 
+    fn json_constructor(
+        &self,
+        kind: JsonKind,
+        output: Option<&pg::JsonOutput>,
+        args: Vec<ast::Expr>,
+    ) -> Result<ast::Expr, ParseError> {
+        self.require_execution(Err(ParseError::not_supported("SQL/JSON constructor")));
+        let output = if let Some(out) = output {
+            let target = out.type_name.as_ref().unwrap();
+            Some(JsonOutput {
+                target: written_type(target)?,
+                setof: target.setof,
+                format: json_format(out.returning.as_ref().unwrap().format.unwrap()),
+            })
+        } else {
+            None
+        };
+        Ok(self.syntax_expr(Syntax::Json(JsonConstructor { kind, output }), args))
+    }
+
+    pub(super) fn json_value(&self, value: &pg::JsonValueExpr) -> Result<ast::Expr, ParseError> {
+        let raw = self.translate_expr(value.raw_expr.as_ref().unwrap())?;
+        Ok(self.syntax_expr(
+            Syntax::JsonValue(json_format(value.format.unwrap())),
+            vec![raw],
+        ))
+    }
+
     pub(super) fn syntax_expr(&self, syntax: Syntax, args: Vec<ast::Expr>) -> ast::Expr {
         let label = match &syntax {
             Syntax::Function { name, .. }
@@ -118,6 +172,25 @@ pub(super) fn sql_value(op: pg::SqlValueFunctionOp) -> ast::SqlValue {
         SvfopCurrentCatalog => ast::SqlValue::CurrentCatalog,
         SvfopCurrentSchema => ast::SqlValue::CurrentSchema,
         SqlvalueFunctionOpUndefined => unreachable!("invalid SQL value"),
+    }
+}
+
+fn json_format(f: pg::JsonFormat) -> ast::JsonFormat {
+    use pg::{JsonEncoding, JsonFormatType};
+    ast::JsonFormat {
+        format_type: match f.format_type() {
+            JsonFormatType::JsFormatDefault => ast::JsonFormatType::Default,
+            JsonFormatType::JsFormatJson => ast::JsonFormatType::Json,
+            JsonFormatType::JsFormatJsonb => ast::JsonFormatType::Jsonb,
+            JsonFormatType::Undefined => unreachable!("invalid JSON format"),
+        },
+        encoding: match f.encoding() {
+            JsonEncoding::JsEncDefault => ast::JsonEncoding::Default,
+            JsonEncoding::JsEncUtf8 => ast::JsonEncoding::Utf8,
+            JsonEncoding::JsEncUtf16 => ast::JsonEncoding::Utf16,
+            JsonEncoding::JsEncUtf32 => ast::JsonEncoding::Utf32,
+            JsonEncoding::Undefined => unreachable!("invalid JSON encoding"),
+        },
     }
 }
 

@@ -4108,6 +4108,9 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         match &node.node {
             Some(Node::XmlExpr(_) | Node::XmlSerialize(_)) => Err(ParseError::not_supported("XML")),
+            Some(Node::JsonObjectConstructor(o)) => self.json_object(o),
+            Some(Node::JsonArrayConstructor(a)) => self.json_array(a),
+            Some(Node::JsonValueExpr(v)) => self.json_value(v),
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
             }
