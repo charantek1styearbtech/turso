@@ -468,3 +468,56 @@ impl Catalog for Snapshot {
         None
     }
 }
+
+impl crate::generator::Source for Snapshot {
+    fn oid(&self, name: &str) -> i64 {
+        self.visible[name]
+    }
+    fn array(&self, element: i64) -> i64 {
+        self.types[&element].array_type
+    }
+    fn collatable(&self, oid: i64) -> bool {
+        self.types[&oid].collation != 0
+    }
+    fn aggregate(&self, oid: u32) -> Option<(char, usize)> {
+        Catalog::aggregate(self, oid)
+    }
+    fn overloads(&self) -> Vec<crate::generator::Overload> {
+        use crate::generator::Overload;
+        let mut rows = vec![];
+        let ns = self.namespaces["pg_catalog"];
+        for (name, procs) in &self.procs {
+            for p in procs.iter().filter(|p| p.ns == ns && p.kind != 'p') {
+                rows.push(Overload {
+                    oid: p.oid as u32,
+                    name: name.clone(),
+                    args: p.args.clone(),
+                    result: p.result,
+                    operator: false,
+                    variadic: p.variadic != 0,
+                    kind: p.kind,
+                });
+            }
+        }
+        for (name, ops) in &self.operators {
+            for op in ops.iter().filter(|o| o.namespace == ns) {
+                rows.push(Overload {
+                    oid: op.row.oid,
+                    name: name.clone(),
+                    args: op
+                        .left
+                        .into_iter()
+                        .chain([op.right])
+                        .map(i64::from)
+                        .collect(),
+                    result: i64::from(op.row.result),
+                    operator: true,
+                    variadic: false,
+                    kind: 'f',
+                });
+            }
+        }
+        rows.sort_by_key(|o| (o.operator, o.oid));
+        rows
+    }
+}

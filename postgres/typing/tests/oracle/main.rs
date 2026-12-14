@@ -1,4 +1,5 @@
 //! Run explicitly with --ignored. A missing reference is a test failure.
+mod guided;
 #[path = "../../../frontend/tests/type_differential/live_pg.rs"]
 mod live_pg;
 mod snapshot;
@@ -329,4 +330,89 @@ fn regressions() {
         run("regression", "CREATE TEMP TABLE ty(x int)", sql.into_iter()),
         0
     );
+}
+
+#[allow(dead_code)]
+#[path = "../../../frontend/tests/type_differential/generator.rs"]
+mod generator;
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn generated() {
+    if let Ok(path) = std::env::var("REPLAY_CASES") {
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let mut lines = stored.lines();
+        assert_eq!(run(&path, lines.next().unwrap(), lines), 0);
+        return;
+    }
+    let seed = std::env::var("SEED")
+        .unwrap_or_else(|_| "42".into())
+        .parse::<u64>()
+        .unwrap();
+    let count = std::env::var("GEN_CASES")
+        .unwrap_or_else(|_| "512".into())
+        .parse::<usize>()
+        .unwrap();
+    let wrong = std::env::var("WRONG_ARGS").unwrap_or_else(|_| "1".into()) != "0";
+    let mut guide = match std::env::var("GUIDED").as_deref() {
+        Ok("1") => Some(guided::Guide::default()),
+        Ok("0") | Err(_) => None,
+        _ => panic!("GUIDED must be 0 or 1"),
+    };
+    run_generated(
+        seed,
+        count,
+        wrong,
+        guide.as_mut(),
+        std::env::var_os("SAVE_CASES"),
+    );
+}
+
+fn run_generated(
+    seed: u64,
+    count: usize,
+    wrong: bool,
+    mut guide: Option<&mut guided::Guide>,
+    save: Option<std::ffi::OsString>,
+) {
+    let pg = connection(LivePg::connect_from_env());
+    let source = Snapshot::read(&pg);
+    let mut generator = generator::Generator::new(seed, wrong, &source);
+    let ddl = generator.create_table_sql(true);
+    let label = format!(
+        "seed={seed} wrong={} guided={}",
+        u8::from(wrong),
+        u8::from(guide.is_some())
+    );
+    let mut save = save.map(|path| std::fs::File::create(path).unwrap());
+    use std::io::Write;
+    if let Some(file) = &mut save {
+        writeln!(file, "{ddl}").unwrap();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining = count;
+    let failures = run_with(&label, &ddl, |coverage| {
+        if remaining == 0 {
+            if let Some(g) = &mut guide {
+                g.report(coverage);
+            }
+            return None;
+        }
+        remaining -= 1;
+        generator.wrong_args = wrong && generator.r.one_in(3);
+        let sql = if let Some(g) = &mut guide {
+            g.generate(&source, &mut generator, coverage)
+        } else {
+            let case = generator.begin_case(true);
+            let expr = generator.expression();
+            format!("SELECT {expr} AS c{} LIMIT 1", case.from)
+        };
+        if let Some(file) = &mut save {
+            writeln!(file, "{sql}").unwrap();
+        }
+        seen.insert(sql.clone());
+        Some(sql)
+    });
+    println!("distinct {label} count={}", seen.len());
+    assert_eq!(failures, 0);
 }
