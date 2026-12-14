@@ -779,17 +779,12 @@ expect {
 expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-concatenated-with-an-untyped-label {
     SELECT ms || 'sad' FROM t WHERE id = 1;
 }
 @sqlstate 22P02
 expect error {
     malformed array literal: "sad"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    operator || of an enum array and a value of unknown type is not supported
 }
 
 @setup mood_values

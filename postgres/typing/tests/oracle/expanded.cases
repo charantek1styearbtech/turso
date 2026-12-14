@@ -769,6 +769,15 @@ SELECT DISTINCT (SELECT i FROM ty) ORDER BY (SELECT i FROM ty)
 SELECT DISTINCT (SELECT 1 FROM ty) ORDER BY (SELECT 1)
 SELECT (SELECT i FROM ty AS q) AS z, (SELECT i FROM ty AS q) AS z ORDER BY z
 SELECT (SELECT t.i FROM ty t,ty u) AS z, (SELECT u.i FROM ty t,ty u) AS z ORDER BY z
+SELECT j || j FROM ty
+SELECT coalesce(j, j || j) FROM ty
+SELECT least(j, j || j), greatest(j, j || j) FROM ty
+SELECT CASE WHEN true THEN j ELSE j || j END FROM ty
+SELECT nullif(j, j || j) FROM ty
+SELECT j || j || true FROM ty
+SELECT 1 + (j || j) FROM ty
+SELECT ('{"a":[1]}'::jsonb #> '{a}') || '[2]'
+SELECT ('{"a":[1]}'::jsonb -> 'a') || '[2]'
 SELECT 'a' NOT ILIKE string_to_table('a,b',',')
 SELECT 'a' NOT LIKE string_to_table('a,b',',')
 SELECT 'a' ILIKE string_to_table('a,b',',')
