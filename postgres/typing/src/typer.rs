@@ -81,8 +81,22 @@ pub struct TypedQuery {
     pub record_fields: BTreeMap<usize, Vec<Column>>,
     // HAVING, ORDER BY and window keys must pass the grouping checks.
     grouped_from: usize,
+    shape: Box<QueryShape>,
+    source_ids: Vec<usize>,
     // Relations whose primary key appears in every grouping set.
     grouped_relations: Vec<usize>,
+}
+
+/// Parts of a query that are not in the list of typed children.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryShape {
+    sources: Vec<(String, String)>,
+    joins: Vec<ast::JoinOperator>,
+    distinct: bool,
+    distinct_on: usize,
+    grouped: bool,
+    having: bool,
+    order: Vec<(ast::SortOrder, ast::NullsOrder)>,
 }
 
 /// Aggregate ordering refers to an argument or an extra sort expression.
@@ -143,6 +157,7 @@ pub enum Kind {
     Array,
     Subscript,
     Subquery {
+        shape: Box<QueryShape>,
         columns: Vec<String>,
     },
     Construct(&'static str),
@@ -161,6 +176,9 @@ pub struct TypedExpr {
     pub argument_types: Vec<u32>,
     explicit: bool,
     collation_conflict: bool,
+    // assign_query_collations reports conflicting explicit collations after
+    // the enclosing query has resolved its operators and functions.
+    invalid_collation: bool,
     arity: usize,
 }
 impl Analysis {
@@ -214,7 +232,7 @@ impl TypedExpr {
             {
                 return Err(format!("unknown coercion function {oid}"));
             }
-            Kind::Subquery { ref columns } if columns.len() > self.children.len() => {
+            Kind::Subquery { ref columns, .. } if columns.len() > self.children.len() => {
                 return Err("missing subquery output".into())
             }
             _ => {}
@@ -280,6 +298,9 @@ pub fn analyze_expr(expr: &Expr, catalog: &dyn Catalog, inputs: Inputs<'_>) -> R
     let empty = BoundStatement::default();
     let level = Typer::new(catalog, inputs, &params, &empty);
     let value = level.typed(expr)?;
+    if value.invalid_collation {
+        return Err(reject("42P21", "conflicting collations"));
+    }
     level.check_sort_collations()?;
     Ok(value)
 }
@@ -296,7 +317,7 @@ enum ExprContext {
 }
 
 /// Metadata for table and subquery ids assigned by the core binder.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct BoundStatement {
     /// A row compared with a subquery must check the subquery first.
     pub errors: Vec<(bool, Error)>,
@@ -315,6 +336,7 @@ struct Typer<'a> {
     params: &'a RefCell<BTreeMap<u32, u32>>,
     bound: &'a BoundStatement,
     pub observe: Option<Observe<'a>>,
+    pub bind_subquery: Option<&'a dyn Fn(ast::TableInternalId) -> Result<TypedQuery>>,
     defer_windows: bool,
     // Share deferred sort errors with expressions at this query level.
     sort_conflict: Rc<Cell<bool>>,
@@ -335,6 +357,7 @@ impl<'a> Typer<'a> {
             params,
             bound,
             observe: None,
+            bind_subquery: None,
             defer_windows: false,
             sort_conflict: Rc::default(),
             expr_context: ExprContext::Ordinary,
@@ -342,6 +365,7 @@ impl<'a> Typer<'a> {
     }
     /// Check the types inferred at all occurrences of each parameter.
     pub fn finish(&self, query: TypedQuery) -> Result<Analysis> {
+        query.check_collations()?;
         let params = self.params.take();
         // check_variable_parameters runs before PREPARE checks for gaps.
         if !params.is_empty()
@@ -392,7 +416,8 @@ impl<'a> Typer<'a> {
             oid: input,
             explicit,
             conflict,
-        } = self.input_collation(&kind, &mut children[..argument_types.len()])?;
+            invalid,
+        } = self.input_collation(&kind, &mut children[..argument_types.len()]);
         let collation = if default == 0 || conflict {
             0
         } else if input == 0 {
@@ -408,12 +433,13 @@ impl<'a> Typer<'a> {
             input_collation: if conflict { 0 } else { input },
             explicit: explicit && collation != 0,
             collation_conflict,
+            invalid_collation: invalid || children.iter().any(|e| e.invalid_collation),
             arity: children.len(),
             argument_types,
             children,
         })
     }
-    fn input_collation(&self, kind: &Kind, args: &mut [TypedExpr]) -> Result<InputCollation> {
+    fn input_collation(&self, kind: &Kind, args: &mut [TypedExpr]) -> InputCollation {
         // parse_collate.c. A row and a query keep independent collations.
         if matches!(
             kind,
@@ -422,8 +448,9 @@ impl<'a> Typer<'a> {
                 | Kind::Subquery { .. }
                 | Kind::Construct("exists" | "and" | "or" | "between" | "row comparison")
         ) {
-            return Ok(InputCollation::default());
+            return InputCollation::default();
         }
+        let mut input = InputCollation::default();
         let mut count = args.len();
         if let Kind::Function {
             oid,
@@ -441,11 +468,9 @@ impl<'a> Typer<'a> {
                 let extra = direct - keys.len();
                 for (arg, key) in values[extra..].iter().zip(keys.iter_mut()) {
                     let mut pair = InputCollation::default();
-                    pair.merge(arg)?;
-                    pair.merge(key)?;
-                    if pair.conflict {
-                        return Err(reject("42P21", "implicit collations"));
-                    }
+                    pair.merge(arg);
+                    pair.merge(key);
+                    input.invalid |= pair.invalid || pair.conflict;
                     key.collation = pair.oid;
                 }
                 if variadic != 0 || keys.len() != 1 {
@@ -455,11 +480,10 @@ impl<'a> Typer<'a> {
         }
         // An aggregate's extra ORDER BY keys and FILTER have their own
         // collations. Only the arguments select the aggregate's collation.
-        let mut input = InputCollation::default();
         for arg in &args[..count] {
-            input.merge(arg)?;
+            input.merge(arg);
         }
-        Ok(input)
+        input
     }
 
     fn construct(&self, name: &'static str, oid: i64, args: Vec<TypedExpr>) -> Result<TypedExpr> {
@@ -517,18 +541,20 @@ struct InputCollation {
     oid: u32,
     explicit: bool,
     conflict: bool,
+    invalid: bool,
 }
 
 impl InputCollation {
-    fn merge(&mut self, e: &TypedExpr) -> Result<()> {
+    fn merge(&mut self, e: &TypedExpr) {
         if e.collation_conflict && !self.explicit {
             self.conflict = true;
         }
         if e.collation == 0 {
-            return Ok(());
+            return;
         }
         if e.explicit && self.explicit && e.collation != self.oid {
-            return Err(reject("42P21", "explicit collations"));
+            self.invalid = true;
+            return;
         }
         if e.explicit || (!self.explicit && !self.conflict && (self.oid == 0 || self.oid == 100)) {
             self.oid = e.collation;
@@ -537,6 +563,5 @@ impl InputCollation {
         } else if !self.explicit && e.collation != self.oid && e.collation != 100 {
             self.conflict = true;
         }
-        Ok(())
     }
 }

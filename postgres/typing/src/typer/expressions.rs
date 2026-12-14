@@ -111,6 +111,7 @@ impl Typer<'_> {
                 }
             }
             Expr::Binary(l, op, r) => self.binary(l, op, r),
+            Expr::MergedColumn(items) => self.merged_column(items),
             Expr::NotNull(e) if matches!(**e, Expr::RowId { .. }) => {
                 self.construct("row present", 16, vec![])
             }
@@ -159,7 +160,19 @@ impl Typer<'_> {
             Expr::Subscript { base, index } => {
                 self.subscript(self.typed(base)?, std::iter::once(index.as_ref()), false, 1)
             }
+            Expr::Between {
+                lhs,
+                not,
+                start,
+                end,
+            } => self.between(lhs, start, end, *not),
             Expr::InList { lhs, not, rhs } => self.in_list(self.typed(lhs)?, self.list(rhs)?, *not),
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs,
+                not_in,
+                query_type,
+            } => self.subquery_result(*subquery_id, lhs.as_deref(), *not_in, query_type),
             Expr::Like {
                 lhs,
                 rhs,
@@ -279,7 +292,33 @@ impl Typer<'_> {
             _ => crate::execution::binary_operator_name(op)
                 .ok_or_else(|| Unsupported::Node(op.into()))?,
         };
-        self.op(symbol, self.typed(l)?, self.typed(r)?)
+        self.binary_operands(&[symbol.into()], l, r)
+    }
+
+    fn binary_operands(&self, names: &[String], l: &Expr, r: &Expr) -> Result<TypedExpr> {
+        if self.compares_row_to_query(l, r) {
+            return self.compare_query(names, l, self.bound_query(r)?, None);
+        }
+        self.operator(names, vec![self.typed(l)?, self.typed(r)?], None)
+    }
+
+    fn merged_column(&self, items: &[Box<Expr>]) -> Result<TypedExpr> {
+        let mut columns = self.list(items)?.into_iter();
+        let mut merged = columns.next().expect("merged column has sources");
+        for next in columns {
+            self.op("=", merged.clone(), next.clone())?;
+            let join = match next.kind {
+                Kind::Column { relation, .. } => self
+                    .bound
+                    .joins
+                    .get(&relation)
+                    .copied()
+                    .unwrap_or(ast::JoinType::INNER),
+                _ => ast::JoinType::INNER,
+            };
+            merged = self.join_column(merged, next, join)?;
+        }
+        Ok(merged)
     }
 
     fn call_expr(
@@ -318,6 +357,28 @@ impl Typer<'_> {
             return self.function_call(&["pg_catalog".into(), name.into()], self.list(args)?, mods);
         }
         self.call(name, args, schema_expr.syntax.as_deref(), mods)
+    }
+
+    fn subquery_result(
+        &self,
+        subquery_id: ast::TableInternalId,
+        lhs: Option<&Expr>,
+        not_in: bool,
+        query_type: &ast::SubqueryType,
+    ) -> Result<TypedExpr> {
+        let query = self.subquery(subquery_id)?;
+        if let Some(lhs) = lhs {
+            let value = self.compare_query(&["=".into()], lhs, query, Some(Quantifier::Any))?;
+            if not_in {
+                self.construct("not", 16, vec![value])
+            } else {
+                Ok(value)
+            }
+        } else if matches!(query_type, ast::SubqueryType::Exists { .. }) {
+            self.construct("exists", 16, vec![query.into_node(self, RECORDOID)?])
+        } else {
+            self.scalar_query(query, false)
+        }
     }
 
     fn like(
@@ -362,6 +423,11 @@ impl Typer<'_> {
                 }
                 1560
             }
+            Literal::Keyword(word)
+                if turso_pg_parser::role_keyword::RoleKeyword::from_word(word).is_some() =>
+            {
+                19
+            }
             Literal::CurrentDate => 1082,
             Literal::CurrentTime => 1266,
             Literal::CurrentTimestamp => 1184,
@@ -401,7 +467,6 @@ impl Typer<'_> {
         mut mods: Modifiers<'_>,
     ) -> Result<TypedExpr> {
         match syntax {
-            Some(Syntax::SymmetricBetween { .. }) => Err(Unsupported::Call.into()),
             Some(Syntax::Function { name, variadic }) => {
                 mods.variadic = *variadic;
                 let mut values = vec![];
@@ -426,10 +491,19 @@ impl Typer<'_> {
                 }
                 self.function_call(name, values, mods)
             }
-            Some(Syntax::Operator(names)) => self.operator(names, self.list(args)?, None),
+            Some(Syntax::Operator(names)) => {
+                if let [l, r] = args {
+                    return self.binary_operands(names, l, r);
+                }
+                self.operator(names, self.list(args)?, None)
+            }
             Some(Syntax::ScalarArray(name, quantifier)) => {
                 self.operator(name, self.list(args)?, Some(*quantifier))
             }
+            Some(Syntax::Comparison(name, quantifier)) => {
+                self.compare_query(name, &args[0], self.bound_query(&args[1])?, *quantifier)
+            }
+            Some(Syntax::ArrayQuery) => self.scalar_query(self.bound_query(&args[0])?, true),
             Some(Syntax::Row) => self.node(Kind::Row, RECORDOID, self.expression_list(args)?),
             Some(Syntax::Json(j)) => self.json(j, self.list(args)?),
             Some(Syntax::JsonValue(format)) => self.json_value(*format, self.typed(&args[0])?),
@@ -455,6 +529,14 @@ impl Typer<'_> {
                 *slice,
                 *dimensions,
             ),
+            Some(Syntax::SymmetricBetween { not }) => {
+                let [lhs, start, end] = args else {
+                    unreachable!("BETWEEN has three operands")
+                };
+                let forward = self.between(lhs, start, end, *not)?;
+                let reverse = self.between(lhs, end, start, *not)?;
+                self.construct(if *not { "and" } else { "or" }, 16, vec![forward, reverse])
+            }
             Some(Syntax::SqlValue(op, precision)) => {
                 let oid = match op {
                     CurrentDate => 1082,
@@ -470,7 +552,6 @@ impl Typer<'_> {
             }
             Some(Syntax::Sort(_)) => unreachable!("sort syntax is handled at the ordering clause"),
             Some(Syntax::NamedArgument(_)) => self.typed(&args[0]),
-            Some(_) => Err(Unsupported::Call.into()),
             None => match name {
                 "record" => self.node(
                     Kind::Row,
@@ -554,6 +635,28 @@ impl Typer<'_> {
             },
         }
     }
+    fn bound_query(&self, operand: &Expr) -> Result<TypedQuery> {
+        match operand {
+            Expr::BindingError(index) => Err(self.bound.errors[*index].1.clone()),
+            Expr::SubqueryResult { subquery_id, .. } => self.subquery(*subquery_id),
+            _ => Err(Unsupported::Node("expected bound subquery").into()),
+        }
+    }
+
+    fn compares_row_to_query(&self, left: &Expr, right: &Expr) -> bool {
+        self.is_row(left)
+            && match right {
+                Expr::SubqueryResult { .. } => true,
+                Expr::BindingError(index) => self.bound.errors[*index].0,
+                _ => false,
+            }
+    }
+
+    fn is_row(&self, e: &Expr) -> bool {
+        matches!(e,Expr::FunctionCall{schema_expr,..} if matches!(schema_expr.syntax.as_deref(),Some(Syntax::Row)))
+            || matches!(e,Expr::Parenthesized(items) if items.len()>1)
+    }
+
     fn case(
         &self,
         base: Option<&Expr>,
@@ -591,10 +694,19 @@ impl Typer<'_> {
         }
         e.argument_types
             .extend(conditions.iter().map(|c| c.ty.id.0));
+        e.invalid_collation |= conditions.iter().any(|e| e.invalid_collation);
         e.children.append(&mut conditions);
         e.arity = e.children.len();
         Ok(e)
     }
+    fn between(&self, lhs: &Expr, start: &Expr, end: &Expr, not: bool) -> Result<TypedExpr> {
+        let (a, b) = if not { ("<", ">") } else { (">=", "<=") };
+        let left = self.binary_operands(&[a.into()], lhs, start)?;
+        let left = self.boolean(left)?;
+        let right = self.binary_operands(&[b.into()], lhs, end)?;
+        self.construct("between", 16, vec![left, self.boolean(right)?])
+    }
+
     pub(super) fn array_input(
         &self,
         expr: &Expr,

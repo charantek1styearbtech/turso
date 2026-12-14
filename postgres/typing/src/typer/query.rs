@@ -42,6 +42,74 @@ impl TypedExpr {
 }
 
 impl Typer<'_> {
+    pub(super) fn subquery(&self, id: ast::TableInternalId) -> Result<TypedQuery> {
+        if let Some(query) = self.bound.subqueries.get(&usize::from(id)) {
+            return Ok(query.clone());
+        }
+        self.bind_subquery
+            .ok_or(Unsupported::Node("unbound subquery"))?(id)
+    }
+
+    pub(super) fn scalar_query(&self, sub: TypedQuery, array: bool) -> Result<TypedExpr> {
+        let [target] = sub.targets.as_slice() else {
+            return Err(reject("42601", "scalar subquery width"));
+        };
+        // get_promoted_array_type adds a dimension when the element
+        // is itself an array. A vector can have its own array type.
+        let oid = if array {
+            let row = self.type_row(target.oid())?;
+            if row.array_type == 0 && row.array_element != 0 {
+                target.oid()
+            } else {
+                self.array_type(target.oid())?
+            }
+        } else {
+            target.oid()
+        };
+        let collation = target.collation;
+        let modifier = target.ty.modifier;
+        let mut node = sub.into_node(self, oid)?;
+        node.collation = collation;
+        node.ty.modifier = modifier;
+        Ok(node)
+    }
+
+    pub(super) fn compare_query(
+        &self,
+        names: &[String],
+        lhs: &Expr,
+        sub: TypedQuery,
+        quantifier: Option<Quantifier>,
+    ) -> Result<TypedExpr> {
+        let left = self.typed(lhs)?;
+        let args = if left.kind == Kind::Row {
+            left.children
+        } else {
+            vec![left]
+        };
+        let outputs = sub
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let mut e = self.node(Kind::QueryOutput(i), target.oid(), vec![])?;
+                e.ty = target.ty;
+                e.collation = target.collation;
+                Ok(e)
+            })
+            .collect::<Result<_>>()?;
+        let comparison = self.row_compare(names, args, outputs)?;
+        self.construct(
+            match quantifier {
+                Some(Quantifier::All) => "all subquery",
+                Some(Quantifier::Any) => "any subquery",
+                None => "subquery comparison",
+            },
+            16,
+            vec![comparison, sub.into_node(self, RECORDOID)?],
+        )
+    }
+
     // transformGroupingSet builds one flat list of typed keys. Count
     // the combinations for parseCheckAggregates without materializing them.
     fn group_key(&self, expr: &Expr, q: &mut TypedQuery) -> Result<(usize, CommonGroupColumns)> {
@@ -293,6 +361,7 @@ impl Typer<'_> {
                 self.require_comparison(value, false)?;
             }
         }
+        q.check_collations()?;
         self.check_sort_collations()?;
         let mut checked = q.targets.iter().chain(&q.clauses[q.grouped_from..]);
         if grouped || checked.clone().any(|e| aggregate_at(e, 0)) {
@@ -391,6 +460,77 @@ impl Typer<'_> {
             })
     }
 }
+impl TypedQuery {
+    pub(super) fn check_collations(&self) -> Result<()> {
+        if self
+            .targets
+            .iter()
+            .chain(&self.clauses)
+            .chain(&self.group_keys)
+            .any(|e| e.invalid_collation)
+        {
+            return Err(reject("42P21", "conflicting collations"));
+        }
+        Ok(())
+    }
+
+    /// Keep the source expressions for parameter checks even when the
+    /// outer query reads only a subset of the result columns.
+    pub fn add_source(&mut self, typer: &Typer<'_>, source: TypedQuery) -> Result<()> {
+        self.clauses.push(source.into_node(typer, RECORDOID)?);
+        // A lateral FROM item can read a column of this query before
+        // grouping. Only the targets, HAVING and sort keys need group keys.
+        self.grouped_from = self.clauses.len();
+        Ok(())
+    }
+
+    pub fn set_sources(&mut self, tables: &[(ast::TableInternalId, &str, &str)]) {
+        for &(id, name, alias) in tables {
+            self.source_ids.push(id.into());
+            self.shape.sources.push((name.to_owned(), alias.to_owned()));
+        }
+    }
+
+    pub(super) fn into_node(mut self, typer: &Typer<'_>, oid: i64) -> Result<TypedExpr> {
+        self.targets.append(&mut self.clauses);
+        self.targets.append(&mut self.group_keys);
+        // Each copy of a subquery has fresh table ids. After binding, its
+        // local columns compare by FROM position as in PostgreSQL Var.
+        if !self.source_ids.is_empty() {
+            for target in &mut self.targets {
+                target.use_local_column_indexes(&self.source_ids, 0);
+            }
+        }
+        typer.node(
+            Kind::Subquery {
+                shape: self.shape,
+                columns: self.names,
+            },
+            oid,
+            self.targets,
+        )
+    }
+}
+
+impl TypedExpr {
+    fn use_local_column_indexes(&mut self, sources: &[usize], level: usize) {
+        if let Kind::Column {
+            relation, depth, ..
+        } = &mut self.kind
+        {
+            if *depth == level {
+                if let Some(index) = sources.iter().position(|s| *s == *relation) {
+                    *relation = index;
+                }
+            }
+        }
+        let inner = level + usize::from(matches!(self.kind, Kind::Subquery { .. }));
+        for child in &mut self.children {
+            child.use_local_column_indexes(sources, inner);
+        }
+    }
+}
+
 pub(super) fn aggregate_at(e: &TypedExpr, level: usize) -> bool {
     if matches!(e.kind, Kind::Function { aggregate: true, window: None, aggregate_level, .. } | Kind::Grouping { aggregate_level } if aggregate_level == level)
     {
@@ -501,6 +641,42 @@ pub struct Arm {
     pub fields: Vec<(String, ast::DialectType)>,
     pub row_start: usize,
     pub sort_conflict: bool,
+}
+
+impl Arm {
+    pub fn new(select: &ast::OneSelect, order_by: &[ast::SortedColumn]) -> Self {
+        let mut arm = Self::default();
+        let shape = &mut arm.query.shape;
+        match select {
+            ast::OneSelect::Select {
+                group_by,
+                distinctness,
+                from,
+                ..
+            } => {
+                arm.grouped = group_by.is_some();
+                arm.distinct = matches!(distinctness, Some(ast::SelectDistinctness::Distinct));
+                shape.distinct = arm.distinct;
+                shape.grouped = arm.grouped;
+                shape.having = group_by.as_ref().is_some_and(|g| g.having.is_some());
+                shape.distinct_on = distinctness.as_ref().map_or(0, |d| d.exprs().len());
+                if let Some(from) = from {
+                    shape.joins.extend(from.joins.iter().map(|j| j.operator));
+                }
+            }
+            ast::OneSelect::Values(rows) => arm.values = Some(rows.first().map_or(0, Vec::len)),
+        }
+        for term in order_by {
+            let direction = term.order.unwrap_or(ast::SortOrder::Asc);
+            let nulls = term.nulls.unwrap_or_else(|| {
+                turso_pg_parser::translator::PostgreSQLTranslator::postgres_default_nulls_order(
+                    direction,
+                )
+            });
+            shape.order.push((direction, nulls));
+        }
+        arm
+    }
 }
 
 pub enum Place {
@@ -616,6 +792,19 @@ impl Typer<'_> {
             }
             Place::Assignment => {
                 self.expr_context = ExprContext::Scalar;
+                // Core splits a row assignment into one SET per column after
+                // binding its subquery. Keep the targets in that same order.
+                if let Expr::SubqueryResult {
+                    subquery_id,
+                    query_type: ast::SubqueryType::RowValue { num_regs, .. },
+                    ..
+                } = expr
+                {
+                    if *num_regs > 1 {
+                        q.clauses.extend(self.subquery(*subquery_id)?.targets);
+                        return Ok(());
+                    }
+                }
                 let value = self.typed(expr)?;
                 value.check_scalar("assignment")?;
                 q.clauses.push(value);
