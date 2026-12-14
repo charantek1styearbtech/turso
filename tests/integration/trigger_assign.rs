@@ -450,55 +450,62 @@ fn upsert_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b FROM u"), ["2|'key'"]);
 }
 
+/// CREATE TRIGGER accepts any assignment, as PostgreSQL accepts a trigger
+/// function that it cannot run. The statement that fires the trigger
+/// compiles its body, and an assignment that core cannot compile fails it
+/// there, before the statement changes a row. An assignment of an AFTER
+/// trigger or of a DELETE trigger fails, because core cannot run it yet.
 #[test]
-fn create_trigger_refuses_unsupported_assignments() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, g AS (a * 2));
-         CREATE VIEW v AS SELECT a FROM t;",
-    )
-    .unwrap();
-    for (sql, message) in [
+fn firing_statement_refuses_unsupported_assignments() {
+    for (trigger, statement, message) in [
         (
             "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT test_assign('a', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
+            "UPDATE t SET a = 1",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE DELETE ON t BEGIN SELECT test_assign('a', 1); END",
+            "DELETE FROM t",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('id', 1); END",
+            "UPDATE t SET a = 1",
             "a trigger cannot set the rowid NEW.id",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('nope', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "no such column: NEW.nope",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('id', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "a trigger cannot set the rowid NEW.id",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('g', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "a trigger cannot set the generated column NEW.g",
         ),
     ] {
-        let error = error(&conn, sql);
-        assert!(error.contains(message), "{sql}: {error}");
+        let db = open(false);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, g AS (a * 2));
+             INSERT INTO t(a) VALUES (0);",
+        )
+        .unwrap();
+        conn.execute(trigger).unwrap();
+        let error = error(&conn, statement);
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(rows(&conn, "SELECT id, a FROM t"), ["1|0"], "{trigger}");
     }
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
-        ),
-        ["0"]
-    );
 }
 
 /// The schema stores the marker call as an ordinary SELECT, and the dialect

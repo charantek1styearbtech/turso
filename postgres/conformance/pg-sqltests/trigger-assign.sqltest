@@ -196,8 +196,9 @@ expect {
     ab
 }
 
-# An assignment to a column that the table does not have fails. tursopg
-# refuses the trigger. PostgreSQL fails when the trigger runs.
+# An assignment to a column that the table does not have fails. PostgreSQL
+# fails when the trigger runs, and tursopg when it compiles the statement
+# that fires the trigger.
 @setup test_assign
 test assignment-to-missing-column-fails {
     CREATE TABLE t (a int, b int);
@@ -208,10 +209,10 @@ test assignment-to-missing-column-fails {
 expect error {
 }
 
-# tursopg can make a test_assign trigger only BEFORE INSERT and BEFORE
-# UPDATE. PostgreSQL also runs it AFTER INSERT, AFTER UPDATE and BEFORE
-# DELETE. The assignment of an AFTER trigger changes nothing, and BEFORE
-# DELETE deletes the row.
+# tursopg can run a test_assign trigger only BEFORE INSERT and BEFORE
+# UPDATE: a statement that fires it at another time fails. PostgreSQL also
+# runs it AFTER INSERT, AFTER UPDATE and BEFORE DELETE. The assignment of an
+# AFTER trigger changes nothing, and BEFORE DELETE deletes the row.
 @setup test_assign
 @compat-gap "syntax:create-trigger"
 test after-insert-trigger-with-assignment {
