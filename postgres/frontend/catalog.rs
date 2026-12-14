@@ -2719,7 +2719,7 @@ fn simple_attribute_row(
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
-fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
+pub(crate) fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
     let parameters: Option<Vec<i64>> = column
         .ty_params
         .iter()
@@ -3609,6 +3609,10 @@ pub(crate) fn user_types(schema: &Schema) -> impl Iterator<Item = UserType<'_>> 
     })
 }
 
+pub(crate) fn stored_type_oid(schema: &Schema, name: &str) -> Option<i64> {
+    stored_user_type_oid(schema, name).or_else(|| pg_type_oid(name))
+}
+
 fn stored_user_type_oid(schema: &Schema, name: &str) -> Option<i64> {
     let td = schema.get_type_def_unchecked(name)?;
     (!td.is_builtin).then(|| user_type_oid(td.stored_name()))
@@ -3738,7 +3742,7 @@ impl SnapshotRows for PgTypeTable {
 }
 
 /// The oid of the schema that has the type.
-fn type_namespace_oid(type_def: &TypeDef) -> i64 {
+pub(crate) fn type_namespace_oid(type_def: &TypeDef) -> i64 {
     namespace_oid(user_type_namespace(type_def))
 }
 
