@@ -1,4 +1,10 @@
-use turso_pg_catalog::{PgOperator, PgProc, PgType, PG_OPERATOR, PG_PROC, PG_TYPE};
+pub trait Source {
+    fn oid(&self, name: &str) -> i64;
+    fn array(&self, element: i64) -> i64;
+    fn collatable(&self, oid: i64) -> bool;
+    fn aggregate(&self, oid: u32) -> Option<(char, usize)>;
+    fn overloads(&self) -> Vec<Overload>;
+}
 
 pub struct Lcg(pub u64);
 
@@ -260,7 +266,7 @@ struct ColumnSpec {
 #[derive(Clone)]
 pub struct Overload {
     pub oid: u32,
-    pub name: &'static str,
+    pub name: String,
     pub args: Vec<i64>,
     pub result: i64,
     pub operator: bool,
@@ -268,13 +274,12 @@ pub struct Overload {
     pub kind: char,
 }
 
-pub struct Generator {
+pub struct Generator<'a> {
+    source: &'a dyn Source,
     pub r: Lcg,
     pub wrong_args: bool,
     pub use_columns: bool,
     alias: Option<String>,
-    pub row_type: i64,
-    pub row_array_type: i64,
     types: Vec<(i64, &'static ScalarType)>,
     elements: Vec<i64>,
     columns: Vec<ColumnSpec>,
@@ -283,19 +288,18 @@ pub struct Generator {
     pub leaves: usize,
 }
 
-impl Generator {
-    pub fn new(seed: u64, wrong_args: bool, executes: bool) -> Generator {
-        let oid = |name: &str| i64::from(pg_type_named(name).oid);
+impl<'a> Generator<'a> {
+    pub fn new(seed: u64, wrong_args: bool, source: &'a dyn Source) -> Generator<'a> {
+        let oid = |name: &str| source.oid(name);
         let types: Vec<(i64, &ScalarType)> =
             SCALAR_TYPES.iter().map(|t| (oid(t.typname), t)).collect();
         let elements: Vec<i64> = ARRAY_ELEMENTS.iter().map(|name| oid(name)).collect();
         let mut generator = Generator {
+            source,
             r: Lcg(seed),
             wrong_args,
             use_columns: true,
             alias: None,
-            row_type: 0,
-            row_array_type: 0,
             types,
             elements,
             columns: Vec::new(),
@@ -304,7 +308,7 @@ impl Generator {
             leaves: 0,
         };
         generator.columns = generator.column_specs();
-        generator.overloads = generator.instantiable_overloads(executes);
+        generator.overloads = generator.instantiable_overloads();
         generator
     }
 
@@ -350,7 +354,7 @@ impl Generator {
     }
 
     fn type_oid(&self, name: &str) -> i64 {
-        i64::from(pg_type_named(name).oid)
+        self.source.oid(name)
     }
 
     /// Drops the columns whose SQL type `keep` refuses, and returns those
@@ -435,9 +439,9 @@ impl Generator {
                 self.shape_of_any(oid, 2)
             }
             _ => {
-                let mut overload = self.r.pick(&self.overloads.clone()).clone();
+                let mut overload = self.r.pick(&self.overloads).clone();
                 while overload.kind == 'a' && !self.r.one_in(8) {
-                    overload = self.r.pick(&self.overloads.clone()).clone();
+                    overload = self.r.pick(&self.overloads).clone();
                 }
                 self.call(&overload, 2)
                     .unwrap_or_else(|| self.leaf_of_random())
@@ -446,7 +450,7 @@ impl Generator {
     }
 
     fn array_type_of(&self, element: i64) -> i64 {
-        pg_type(element).map_or(0, |row| i64::from(row.typarray))
+        self.source.array(element)
     }
 
     fn type_name(&self, oid: i64) -> Option<String> {
@@ -743,7 +747,7 @@ impl Generator {
     }
 
     fn is_collatable(&self, oid: i64) -> bool {
-        pg_type(oid).is_some_and(|row| row.typcollation != 0)
+        self.source.collatable(oid)
     }
 
     fn array_of(&mut self, oid: i64) -> Option<String> {
@@ -951,12 +955,12 @@ impl Generator {
         }
         if overload.operator {
             return match args.as_slice() {
-                [only] => Some(self.prefix_operator(overload.name, only)),
-                [left, right] => Some(self.binary_operator(overload.name, left, right)),
+                [only] => Some(self.prefix_operator(&overload.name, only)),
+                [left, right] => Some(self.binary_operator(&overload.name, left, right)),
                 _ => None,
             };
         }
-        let name = overload.name;
+        let name = &overload.name;
         let (distinct, within_group_split, order_by, filter, over) =
             self.call_modifiers(overload, depth);
         let argument_text = match within_group_split {
@@ -1019,14 +1023,11 @@ impl Generator {
         if overload.operator || !matches!(overload.kind, 'a' | 'w') {
             return (distinct, split, order_by, filter, over);
         }
-        let aggregate = turso_pg_catalog::PgAggregate::by_aggfnoid(overload.oid);
+        let aggregate = self.source.aggregate(overload.oid);
         if overload.kind == 'a' {
-            if let Some(aggregate) = aggregate {
-                if matches!(aggregate.aggkind, 'o' | 'h') && !self.r.one_in(10) {
-                    split = Some(
-                        usize::try_from(aggregate.aggnumdirectargs)
-                            .expect("a count of direct arguments"),
-                    );
+            if let Some((kind, count)) = aggregate {
+                if matches!(kind, 'o' | 'h') && !self.r.one_in(10) {
+                    split = Some(count);
                 } else if self.r.one_in(12) {
                     split = Some(self.r.below(3));
                 }
@@ -1176,39 +1177,8 @@ impl Generator {
         })
     }
 
-    /// The functions and operators of pg_catalog whose parameters the generator can fill.
-    fn instantiable_overloads(&self, executes: bool) -> Vec<Overload> {
-        let mut overloads = Vec::new();
-        for row in PG_PROC.iter().filter(|row| is_candidate(row, executes)) {
-            overloads.push(Overload {
-                oid: row.oid,
-                name: row.proname,
-                args: row.proargtypes.iter().map(|&t| i64::from(t)).collect(),
-                result: i64::from(row.prorettype),
-                operator: false,
-                variadic: row.provariadic != 0,
-                kind: row.prokind,
-            });
-        }
-        for row in PG_OPERATOR
-            .iter()
-            .filter(|row| operator_is_candidate(row, executes))
-        {
-            let args = [row.oprleft, row.oprright]
-                .into_iter()
-                .filter(|&t| t != 0)
-                .map(i64::from)
-                .collect();
-            overloads.push(Overload {
-                oid: 0,
-                name: row.oprname,
-                args,
-                result: i64::from(row.oprresult),
-                operator: true,
-                variadic: false,
-                kind: 'f',
-            });
-        }
+    fn instantiable_overloads(&self) -> Vec<Overload> {
+        let mut overloads = self.source.overloads();
         let fillable = |overload: &Overload| {
             overload.args.iter().all(|&param| {
                 self.type_name(param).is_some()
@@ -1231,50 +1201,4 @@ fn quote(name: &str) -> String {
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
-}
-
-const SIDE_EFFECTS: &[&str] = &[
-    "nextval",
-    "setval",
-    "currval",
-    "set_config",
-    "lo_import",
-    "lo_export",
-    "lo_unlink",
-    "lo_create",
-    "lo_creat",
-    "lowrite",
-    "lo_put",
-    "lo_truncate",
-    "pg_sleep",
-    "pg_sleep_for",
-    "pg_sleep_until",
-    "random_normal",
-    "gen_random_uuid",
-    "uuidv7",
-];
-
-fn is_candidate(row: &PgProc, executes: bool) -> bool {
-    row.pronamespace == 11
-        && matches!(row.prokind, 'f' | 'a' | 'w')
-        && (!executes || (row.provolatile != 'v' && !SIDE_EFFECTS.contains(&row.proname)))
-        && row.pronargs <= if executes { 4 } else { 7 }
-}
-
-fn operator_is_candidate(row: &PgOperator, executes: bool) -> bool {
-    row.oprnamespace == 11
-        && PG_PROC
-            .iter()
-            .any(|p| p.oid == row.oprcode && (!executes || p.provolatile != 'v'))
-}
-
-fn pg_type(oid: i64) -> Option<&'static PgType> {
-    PgType::by_oid(u32::try_from(oid).ok()?)
-}
-
-fn pg_type_named(name: &str) -> &'static PgType {
-    PG_TYPE
-        .iter()
-        .find(|row| row.typname == name)
-        .expect("a built-in type")
 }

@@ -5,6 +5,7 @@
 mod generator;
 mod live_pg;
 mod run;
+mod source;
 
 use generator::Generator;
 use live_pg::LivePg;
@@ -20,7 +21,7 @@ fn result_column_types_agree_with_postgres() {
     pg.query("SET statement_timeout = '2s'")
         .expect("the timeout is set");
     let mut run = Run::from_env("type_differential");
-    let mut generator = Generator::new(run.seed, run.wrong_args, true);
+    let mut generator = Generator::new(run.seed, run.wrong_args, &source::Builtins);
     // Strict typing refuses what the typer can't type, so every PostgreSQL
     // type that tursopg gives comes from the typer.
     let (_io, db) = turso_pg::open_database_with_typing(
@@ -46,7 +47,6 @@ fn result_column_types_agree_with_postgres() {
     println!("column types that tursopg can't create: {dropped:?}");
     pg.query(&generator.create_table_sql(true))
         .expect("the table is created");
-    (generator.row_type, generator.row_array_type) = live_pg::row_types_of_table(&pg);
     tursopg
         .execute(generator.create_table_sql(false))
         .expect("tursopg creates the table");
