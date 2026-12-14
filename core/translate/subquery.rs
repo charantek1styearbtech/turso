@@ -863,15 +863,20 @@ pub fn bind_subqueries_from_values(
         allows_aggregates: true,
         ..*scope
     };
-    for expr in values.iter_mut().flatten() {
-        bind_names_and_subqueries(
-            expr,
-            Some(table_references),
-            &scope,
-            resolver,
-            program,
-            connection,
-        )?;
+    for row in values {
+        for expr in row {
+            bind_names_and_subqueries(
+                expr,
+                Some(table_references),
+                &scope,
+                resolver,
+                program,
+                connection,
+            )?;
+        }
+        if let Some(typing) = resolver.statement {
+            typing.values_row()?;
+        }
     }
     bound.extend(query.subqueries.into_inner());
     Ok(())

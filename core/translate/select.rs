@@ -110,7 +110,11 @@ fn translate_select_with_source(
         start,
         query_destination,
         connection,
-        insert_value_columns.is_some(),
+        if insert_value_columns.is_some() {
+            SelectSource::Insert
+        } else {
+            SelectSource::Query
+        },
     )?;
     plan_subqueries_of_query(program, &mut plan, resolver)?;
     if program.trigger.is_some() {
@@ -355,8 +359,14 @@ pub(crate) fn bind_select_plan(
         start,
         query_destination,
         connection,
-        false,
+        SelectSource::Query,
     )
+}
+
+pub(crate) enum SelectSource {
+    Query,
+    Insert,
+    RecursiveTerm,
 }
 
 /// Binds a first SELECT arm followed by zero or more compound arms, as
@@ -378,7 +388,7 @@ pub(crate) fn bind_select_plan_from_arms(
     start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    source: SelectSource,
 ) -> Result<Plan> {
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
@@ -395,7 +405,14 @@ pub(crate) fn bind_select_plan_from_arms(
     // copy of the next arm in this frame and in the frame of
     // prepare_compound_select_plan while the arms are planned.
     let compound_arms = compound_arms.into_iter();
-    let plan = if compound_arms.len() == 0 {
+    let is_insert_source = matches!(source, SelectSource::Insert);
+    if let Some(typing) = resolver.statement {
+        // Core binds the two sides of a recursive UNION separately. Their
+        // output types still depend on the other side of that UNION.
+        let compound = compound_arms.len() != 0 || matches!(source, SelectSource::RecursiveTerm);
+        typing.start_query(compound, is_insert_source);
+    }
+    let mut plan = if compound_arms.len() == 0 {
         Plan::Select(prepare_one_select_plan(
             first_arm,
             resolver,
@@ -431,6 +448,14 @@ pub(crate) fn bind_select_plan_from_arms(
             connection,
         )?
     };
+    if let Some(typing) = resolver.statement {
+        let types = typing.finish_query()?;
+        if let Plan::CompoundSelect { left, .. } = &mut plan {
+            for (col, ty) in left[0].0.result_columns.iter_mut().zip(types) {
+                col.dialect_type = Some(ty);
+            }
+        }
+    }
     Ok(plan)
 }
 
@@ -506,6 +531,9 @@ fn prepare_compound_select_plan(
                 false,
             )
         })?;
+        if let Some(typing) = resolver.statement {
+            typing.combine(operator)?;
+        }
     }
 
     finish_compound_select_plan(
@@ -549,7 +577,9 @@ fn finish_compound_select_plan(
             );
         }
     }
-    crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    if !resolver.statement.is_some_and(|s| s.analysis_only()) {
+        crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    }
     let root = scope.root();
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
@@ -595,6 +625,9 @@ fn prepare_one_select_plan(
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
 ) -> Result<Box<SelectPlan>> {
+    if let Some(typing) = resolver.statement {
+        typing.start_arm(&select, &order_by);
+    }
     match select {
         ast::OneSelect::Select {
             columns,
@@ -1088,14 +1121,49 @@ fn bind_clauses_and_plan(
             parse_limit(l, scope, resolver, program, connection)
         })?;
 
-        debug_assert_bound(
-            &plan,
-            &query.windows.borrow().1,
-            having_predicates.as_deref(),
-            group_by.as_ref(),
-            &key,
-            distinctness.as_ref(),
-        );
+        if query.pending_windows.get() {
+            let target_scope = BindScope {
+                clause: SubqueryOrigin::SelectList,
+                never_evaluated: bind_as_never_evaluated,
+                computes_aggregates: true,
+                allows_windows: true,
+                ..*scope
+            };
+            let mut finish = |expr: &mut Expr, scope: &BindScope<'_>| {
+                super::expr::finish_window_expression(
+                    expr,
+                    &mut plan.table_references,
+                    scope,
+                    resolver,
+                    program,
+                    connection,
+                )
+            };
+            for column in &mut plan.result_columns {
+                finish(&mut column.expr, &target_scope)?;
+            }
+            for (expr, _, _) in &mut key {
+                finish(expr, &order_by_scope)?;
+            }
+            if let Some(ast::SelectDistinctness::DistinctOn(items)) = &mut distinctness {
+                for expr in items {
+                    finish(expr, &order_by_scope)?;
+                }
+            }
+        }
+        if !resolver
+            .statement
+            .is_some_and(|typing| typing.skip_execution())
+        {
+            debug_assert_bound(
+                &plan,
+                &query.windows.borrow().1,
+                having_predicates.as_deref(),
+                group_by.as_ref(),
+                &key,
+                distinctness.as_ref(),
+            );
+        }
     }
     let QueryBindContext {
         subqueries,
@@ -1107,6 +1175,12 @@ fn bind_clauses_and_plan(
     plan.non_from_clause_subqueries = subqueries.into_inner();
     plan.aggregates = aggregates.into_inner();
     let (windows, _) = windows.into_inner();
+    if let Some(typing) = resolver.statement {
+        finish_arm(typing, &mut plan)?;
+        if typing.skip_execution() {
+            return Ok(Box::new(plan));
+        }
+    }
     plan_bound_select(
         plan,
         BoundSelectClauses {
@@ -1125,6 +1199,29 @@ fn bind_clauses_and_plan(
         resolver,
         program,
     )
+}
+
+fn finish_arm(typing: &dyn crate::dialect::StatementTyping, plan: &mut SelectPlan) -> Result<()> {
+    let names = plan
+        .result_columns
+        .iter()
+        .map(|column| {
+            column
+                .output_column_name(&plan.table_references)
+                .unwrap_or("?column?")
+                .to_owned()
+        })
+        .collect();
+    let sources: Vec<_> = plan
+        .joined_tables()
+        .iter()
+        .map(|t| (t.internal_id, t.table.name(), t.identifier.as_str()))
+        .collect();
+    let types = typing.finish_arm(names, &sources)?;
+    for (column, ty) in plan.result_columns.iter_mut().zip(types) {
+        column.dialect_type = Some(ty);
+    }
+    Ok(())
 }
 
 /// The clauses of a SELECT core after [finish_select_plan] has bound their
@@ -1498,7 +1595,7 @@ fn plan_bound_select(
 
     {
         trace_stack!("validate_plan");
-        validate_expr_correct_column_counts(&plan)?;
+        validate_expr_correct_column_counts(&plan, resolver)?;
     }
 
     // Return the unoptimized query plan
@@ -1528,8 +1625,9 @@ fn bind_result_columns(
             }
             ResultColumn::Expr(mut expr, maybe_alias) => {
                 // Take the name before binding replaces the identifier.
-                let written_name =
-                    column_reference_name(&expr).map(|name| name.as_str().to_string());
+                let written_name = column_reference_name(&expr)
+                    .map(|name| name.as_str().to_string())
+                    .or_else(|| resolver.statement.and_then(|s| s.output_name(&expr)));
                 bind_names_and_subqueries(
                     &mut expr,
                     Some(&mut plan.table_references),
@@ -1544,6 +1642,24 @@ fn bind_result_columns(
                     program,
                     connection,
                 )?;
+                if let Some(typing) = resolver.statement {
+                    let fields = typing.expanded_fields();
+                    if !fields.is_empty() {
+                        for (label, ty) in fields {
+                            plan.result_columns.push(ResultSetColumn {
+                                alias: Some(label),
+                                name_source: NameSource::Expression,
+                                implicit_column_name: None,
+                                written_name: None,
+                                expr: *expr.clone(),
+                                contains_aggregates: false,
+                                dialect_type: Some(ty),
+                                values_type: None,
+                            });
+                        }
+                        continue;
+                    }
+                }
                 let contains_aggregates =
                     first_aggregate_without_over_clause(&expr, resolver)?.is_some();
                 let (alias, implicit_column_name, written_name) = match maybe_alias {
@@ -1807,6 +1923,11 @@ fn prepare_values_plan(
         crate::bail_parse_error!("LIMIT clause is not allowed with VALUES clause");
     }
     let len = values[0].len();
+    if resolver.statement.is_some_and(|s| !s.analysis_only())
+        && values.iter().any(|row| row.len() != len)
+    {
+        crate::bail_parse_error!("VALUES lists must all be the same length");
+    }
     if len > crate::types::MAX_COLUMN {
         crate::bail_parse_error!("too many columns in result set");
     }
@@ -1840,7 +1961,7 @@ fn prepare_values_plan(
 
     // The values of a column are one result, so they have one type.
     // An INSERT converts each row to its target column, so its rows may differ in type.
-    if !is_insert_source {
+    if !is_insert_source && !resolver.statement.is_some_and(|s| s.analysis_only()) {
         crate::translate::collate::cast_values_columns(&mut values, &table_references, resolver)?;
         let context =
             crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
@@ -1878,7 +1999,13 @@ fn prepare_values_plan(
         codegen_error: None,
     };
 
-    validate_expr_correct_column_counts(&plan)?;
+    if let Some(typing) = resolver.statement {
+        finish_arm(typing, &mut plan)?;
+        if typing.skip_execution() {
+            return Ok(Box::new(plan));
+        }
+    }
+    validate_expr_correct_column_counts(&plan, resolver)?;
     if !is_insert_source {
         set_values_types(&mut plan, resolver);
     }
@@ -1951,7 +2078,15 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 
 /// Validate that all expressions in the plan return the correct number of values;
 /// generally this only applies to parenthesized lists and subqueries.
-fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
+fn validate_expr_correct_column_counts(plan: &SelectPlan, resolver: &Resolver) -> Result<()> {
+    let result = check_column_counts(plan);
+    match resolver.statement {
+        Some(typing) => result.or_else(|error| typing.execution_error(error)),
+        None => result,
+    }
+}
+
+fn check_column_counts(plan: &SelectPlan) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         let vec_size = expr_vector_size(&result_column.expr)?;
         if vec_size != 1 {
@@ -2110,6 +2245,8 @@ fn debug_assert_bound(
     }
     let window_exprs = named_windows
         .iter()
+        // A dialect can inline a window at each use. In that case only the copies are bound.
+        .filter(|window| window.names_bound)
         .filter_map(|window| window.bound.as_ref())
         .flat_map(|bound| {
             bound
