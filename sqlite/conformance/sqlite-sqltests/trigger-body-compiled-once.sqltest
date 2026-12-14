@@ -1,0 +1,69 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# A statement compiles the body of each trigger one time, and calls this body
+# each time that it fires the trigger. A trigger does not fire while it runs,
+# also when a statement of its body fires it again, directly or through other
+# triggers.
+
+# a and b fire each other. c fires a, which fires b, and then c fires b, which
+# fires a. In each chain, each trigger fires one time.
+@cross-check-integrity
+test trigger-cycle-with-two-entries {
+    CREATE TABLE t(x);
+    CREATE TABLE u(x);
+    CREATE TABLE v(x);
+    CREATE TABLE log(name, x);
+    CREATE TRIGGER a AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES ('a', NEW.x);
+        INSERT INTO u VALUES (NEW.x + 1);
+    END;
+    CREATE TRIGGER b AFTER INSERT ON u BEGIN
+        INSERT INTO log VALUES ('b', NEW.x);
+        INSERT INTO t VALUES (NEW.x + 10);
+    END;
+    CREATE TRIGGER c AFTER INSERT ON v BEGIN
+        INSERT INTO t VALUES (NEW.x);
+        INSERT INTO u VALUES (NEW.x + 100);
+    END;
+    INSERT INTO v VALUES (1);
+    SELECT name, x FROM log ORDER BY rowid;
+}
+expect {
+    a|1
+    b|2
+    b|101
+    a|111
+}
+
+# The UPDATE in the body of tr1 fires tr1, which does not fire while it runs,
+# and tr2, which writes b. After its BEFORE triggers, the UPDATE in the body
+# reads again the columns that it does not set, so it keeps the b of tr2.
+@cross-check-integrity
+test before-update-trigger-that-fires-itself-keeps-row-of-other-trigger {
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES (0, 0, 0);
+    CREATE TRIGGER tr1 BEFORE UPDATE ON t WHEN NEW.a = 1 BEGIN
+        UPDATE t SET c = c + 1;
+    END;
+    CREATE TRIGGER tr2 BEFORE UPDATE ON t WHEN NEW.c = 1 BEGIN
+        UPDATE t SET b = 7;
+    END;
+    UPDATE t SET a = 1;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|7|1
+}
+
+# An UPDATE compiles the bodies of its BEFORE triggers before it plans the
+# statement, and keeps the error of a body that does not compile. Without an
+# error of its own, the statement gives this error.
+test error-of-before-update-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tb BEFORE UPDATE ON t BEGIN SELECT nosuchfunc(1); END;
+    UPDATE t SET a = 1;
+}
+expect error {
+    no such function: nosuchfunc
+}

@@ -2,7 +2,7 @@ use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
-use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
@@ -11,9 +11,7 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{
-    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
-};
+use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -25,7 +23,7 @@ use crate::{
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
-use super::emitter::update::set_value_sources;
+use super::emitter::update::{set_value_sources, update_firing_statement};
 use super::expand::{parse_from, CteScope};
 use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
@@ -80,8 +78,17 @@ pub fn plan_update(
     connection: &Arc<crate::Connection>,
     root: &BindScope,
 ) -> crate::Result<Plan> {
-    let plan =
-        prepare_and_optimize_update_plan(program, resolver, body, connection, false, None, root)?;
+    let before_trigger_columns = before_trigger_columns(&body, resolver, program)?;
+    let plan = prepare_and_optimize_update_plan(
+        program,
+        resolver,
+        body,
+        connection,
+        false,
+        None,
+        root,
+        before_trigger_columns,
+    )?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
@@ -175,6 +182,7 @@ pub fn translate_update_for_schema_change(
     connection: &Arc<crate::Connection>,
     ddl_query: &str,
 ) -> crate::Result<()> {
+    let before_trigger_columns = before_trigger_columns(&body, resolver, program)?;
     let plan = prepare_and_optimize_update_plan(
         program,
         resolver,
@@ -183,6 +191,7 @@ pub fn translate_update_for_schema_change(
         true,
         Some(ddl_query),
         &BindScope::default(),
+        before_trigger_columns,
     )?;
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
@@ -190,6 +199,41 @@ pub fn translate_update_for_schema_change(
     Ok(())
 }
 
+/// The columns that the BEFORE triggers of the UPDATE `body` can assign.
+/// The UPDATE compiles the bodies of these triggers here, before it plans
+/// the statement: the compilation of nested triggers recurses through this
+/// function (see [crate::translate::translate_inner]), and the frames of
+/// the planner are large. A body that does not compile assigns no column,
+/// and the UPDATE gives its error where it calls the body.
+#[inline(never)]
+fn before_trigger_columns(
+    body: &ast::Update,
+    resolver: &Resolver,
+    program: &ProgramBuilder,
+) -> crate::Result<ColumnMask> {
+    let Ok(namespace) = resolver.resolve_queried_table(&body.tbl_name) else {
+        return Ok(ColumnMask::default());
+    };
+    let table = resolver.with_schema(namespace.database_id, |s| {
+        s.get_table(namespace.id, body.tbl_name.name.as_str())
+    });
+    let Some(btree) = table.and_then(|table| table.btree()) else {
+        return Ok(ColumnMask::default());
+    };
+    // The emitter makes the firing statement with the same function, so it
+    // finds the bodies that this compiles.
+    let firing = update_firing_statement(
+        program,
+        &btree,
+        namespace,
+        UpdatedColumns::Sets(&body.sets),
+        body.or_conflict,
+    );
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    Ok(before_triggers.assigned_columns().clone())
+}
+
+#[expect(clippy::too_many_arguments)]
 fn prepare_and_optimize_update_plan(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -198,6 +242,7 @@ fn prepare_and_optimize_update_plan(
     is_internal_schema_change: bool,
     ddl_query_for_cdc_update: Option<&str>,
     root: &BindScope,
+    columns_modified_by_triggers: ColumnMask,
 ) -> crate::Result<Plan> {
     let cte_scope = body
         .with
@@ -215,6 +260,7 @@ fn prepare_and_optimize_update_plan(
         &scope,
         connection,
         is_internal_schema_change,
+        columns_modified_by_triggers,
     )?;
 
     if let Some(ddl_query_for_cdc_update) = ddl_query_for_cdc_update {
@@ -269,6 +315,8 @@ fn validate_update(
     }))
 }
 
+/// `columns_modified_by_triggers` are the columns that the BEFORE triggers
+/// of the statement can assign (see [before_trigger_columns]).
 fn prepare_update_plan(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -276,6 +324,7 @@ fn prepare_update_plan(
     scope: &BindScope,
     connection: &Arc<crate::Connection>,
     is_internal_schema_change: bool,
+    columns_modified_by_triggers: ColumnMask,
 ) -> crate::Result<UpdatePlan> {
     let namespace = resolver.resolve_queried_table(&body.tbl_name)?;
     let database_id = namespace.database_id;
@@ -554,25 +603,6 @@ fn prepare_update_plan(
         resolver,
     )?;
 
-    let columns_modified_by_triggers = match table.btree() {
-        Some(btree) => {
-            let before_triggers = get_triggers_including_temp(
-                resolver,
-                namespace,
-                TriggerEvent::Update,
-                TriggerTime::Before,
-                Some(UpdatedColumns::SetClauses(&set_clauses)),
-                &btree,
-                connection,
-            );
-            columns_modified_by_triggers(
-                &before_triggers,
-                &btree,
-                resolver.catalog.dialect.as_ref(),
-            )?
-        }
-        None => ColumnMask::default(),
-    };
     let indexes_to_update = collect_indexes_to_update(
         &table,
         &table_name,

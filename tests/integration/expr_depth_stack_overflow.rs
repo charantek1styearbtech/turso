@@ -565,6 +565,56 @@ fn trigger_tree_with_a_bad_leaf(levels: usize) -> Vec<String> {
     tables.chain(tree).chain(std::iter::once(leaf)).collect()
 }
 
+/// A statement compiles the body of a trigger one time, at the level of its
+/// first call, and calls this body at each level where the trigger fires.
+/// Here the first statement of the body of tr0 fires the chain tr1, tr2, and
+/// so on, past the trigger depth limit, but no row gets there. The second
+/// statement fires tr999 at the second level, where its chain is short. The
+/// INSERT fails when core compiles the chain of the first statement, where
+/// SQLite fails only when a row gets past the limit.
+#[test]
+fn trigger_past_the_depth_limit_fails_also_where_its_chain_is_short() {
+    let last = MAX_TRIGGER_DEPTH;
+    let mut setup = trigger_chain(last + 1);
+    setup[last + 2] = "CREATE TRIGGER tr0 AFTER INSERT ON t0 BEGIN \
+         INSERT INTO t1 SELECT NEW.x WHERE NEW.x < 0; \
+         INSERT INTO t999 VALUES (NEW.x); END"
+        .to_string();
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO t0 VALUES (1)",
+        "SELECT count(*) FROM t0".to_string(),
+    );
+    assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
+    assert_eq!(rows, 0);
+}
+
+/// The other order: the first statement of the body of tr0 fires tr999 at
+/// the second level, where its chain is short. The second statement fires
+/// the chain tr1, tr2, and so on, but no row gets there. At level 1000, the
+/// chain calls the body of tr999 that the statement compiled at the second
+/// level, so the compilation stays under the trigger depth limit. Thus the
+/// INSERT runs. SQLite runs it too, because it fails only when a row gets
+/// past the limit.
+#[test]
+fn trigger_chain_uses_a_body_compiled_at_a_lower_level() {
+    let last = MAX_TRIGGER_DEPTH;
+    let mut setup = trigger_chain(last + 1);
+    setup[last + 2] = "CREATE TRIGGER tr0 AFTER INSERT ON t0 BEGIN \
+         INSERT INTO t999 VALUES (NEW.x); \
+         INSERT INTO t1 SELECT NEW.x WHERE NEW.x < 0; END"
+        .to_string();
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO t0 VALUES (1)",
+        format!("SELECT count(*) FROM t{}", last + 1),
+    );
+    result.unwrap();
+    assert_eq!(rows, 1);
+}
+
 /// Statements that make a chain of `actions` foreign key actions: the key of
 /// each table `t<i>` refers to the key of `t<i - 1>` with ON DELETE CASCADE,
 /// so a delete from `t0` cascades through the chain.

@@ -24,6 +24,14 @@ pub(super) struct BuiltSubprogram {
     needs: SubprogramNeeds,
 }
 
+impl BuiltSubprogram {
+    /// The program, for the slot that a call reads when the call comes
+    /// before the end of the build of the subprogram.
+    pub(super) fn program(&self) -> &Arc<PreparedProgram> {
+        &self.program
+    }
+}
+
 /// What a subprogram needs from the statement that runs it.
 struct SubprogramNeeds {
     /// The subprogram can raise ABORT. A statement that writes more than one
