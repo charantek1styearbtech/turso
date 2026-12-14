@@ -184,6 +184,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
+                            | ast::Expr::BindingError(_)
                             | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
@@ -392,6 +393,7 @@ pub(crate) fn for_each_child_mut(
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::BindingError(_)
         | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)

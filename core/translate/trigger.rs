@@ -490,6 +490,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
+                | ast::Expr::BindingError(_)
                 | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)

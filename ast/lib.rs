@@ -814,6 +814,9 @@ pub enum Expr {
         /// index expression
         index: Box<Expr>,
     },
+    /// An error at a specific operand. The dialect reports it when it
+    /// visits that operand in its own analysis order.
+    BindingError(usize),
     /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).

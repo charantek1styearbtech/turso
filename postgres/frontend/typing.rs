@@ -64,6 +64,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                 .chain(else_expr.as_deref()),
             typer,
         ),
+        ast::Expr::BindingError(_) => unreachable!("binding error after analysis"),
         ast::Expr::FunctionCall {
             name,
             args,

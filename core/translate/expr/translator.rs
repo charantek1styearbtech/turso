@@ -192,6 +192,7 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        turso_ast::Expr::BindingError(_) => unreachable!("binding error after analysis"),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
