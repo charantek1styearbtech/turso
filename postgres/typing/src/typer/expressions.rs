@@ -293,6 +293,9 @@ impl Typer<'_> {
                 .construct("bound call", i64::from(result.id.0), self.list(args)?)?
                 .with_modifier(result.modifier.0));
         }
+        if schema_expr.field_notation {
+            return self.field_access(&args[0], name);
+        }
         if let Some(op) = &schema_expr.operator {
             if let [array, value] = args {
                 if name == "array_contains" {
@@ -369,6 +372,26 @@ impl Typer<'_> {
         items.iter().map(|e| self.typed(e)).collect()
     }
 
+    fn field_access(&self, value: &Expr, name: &str) -> Result<TypedExpr> {
+        let row = self.typed(value)?;
+        if let Some(field) = self.project(&row, name)? {
+            return Ok(field);
+        }
+        let code =
+            if row.oid() == RECORDOID || self.type_row(row.oid())?.kind == TypeKind::Composite {
+                "42703"
+            } else {
+                "42809"
+            };
+        self.function_call(&[name.to_owned()], vec![row], Modifiers::default())
+            .map_err(|err| match err {
+                Error::Rejected(e) if matches!(e.sqlstate(), "42883" | "42725") => {
+                    reject(code, "field selection")
+                }
+                other => other,
+            })
+    }
+
     fn call(
         &self,
         name: &str,
@@ -406,6 +429,8 @@ impl Typer<'_> {
             Some(Syntax::ScalarArray(name, quantifier)) => {
                 self.operator(name, self.list(args)?, Some(*quantifier))
             }
+            Some(Syntax::Row) => self.node(Kind::Row, RECORDOID, self.expression_list(args)?),
+            Some(Syntax::ExpandRow) => Err(reject("0A000", "star in scalar expression")),
             Some(Syntax::Subscripts { slice, dimensions }) => self.subscript(
                 self.typed(&args[0])?,
                 args[1..].iter().map(Box::as_ref),
@@ -429,6 +454,13 @@ impl Typer<'_> {
             Some(Syntax::NamedArgument(_)) => self.typed(&args[0]),
             Some(_) => Err(Unsupported::Call.into()),
             None => match name {
+                "record" => self.node(
+                    Kind::Row,
+                    RECORDOID,
+                    args.chunks_exact(2)
+                        .map(|pair| self.typed(&pair[1]))
+                        .collect::<Result<_>>()?,
+                ),
                 "array" => self.array(args, None),
                 "array_element" if args.len() == 2 => {
                     // Each dimension is one runtime call. PostgreSQL resolves
