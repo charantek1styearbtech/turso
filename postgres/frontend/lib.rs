@@ -65,6 +65,7 @@ pub use time_zone::check_time_zone;
 pub use turso_core::{
     types, Database, DatabaseOpts, Func, LimboError, Numeric, OpenFlags, PlatformIO, StepResult,
 };
+pub use typing_hook::analyze;
 
 pub mod vtab {
     pub use turso_core::VirtualTable;

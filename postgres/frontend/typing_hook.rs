@@ -202,7 +202,173 @@ fn analysis_error(error: Error) -> turso_core::LimboError {
     }
 }
 
+/// Bind with the same core binder as a prepared statement. The caller
+/// supplies all catalog rows, including the descriptors of base tables.
+pub fn analyze(
+    connection: &Arc<Connection>,
+    parsed: &ast::Stmt,
+    catalog: &dyn Catalog,
+    inputs: Inputs<'_>,
+) -> std::result::Result<Analysis, Error> {
+    let stmt = Statement {
+        source: Source::Snapshot { catalog, inputs },
+        state: RefCell::new(State::new(parsed)),
+        params: inputs.parameter_types(),
+    };
+    let result = match parsed {
+        ast::Stmt::CreateTable {
+            body: ast::CreateTableBody::ColumnsAndConstraints { .. },
+            ..
+        }
+        | ast::Stmt::CreateDomain { .. }
+        | ast::Stmt::CreatePolicy(_)
+        | ast::Stmt::AlterTable(_) => stmt.definition(connection, parsed),
+        _ => connection.analyze_statement(parsed.clone(), &stmt),
+    };
+    if let Err(e) = result {
+        let report = crate::error::ErrorReport::from(&e);
+        return Err(Error::Rejected(
+            turso_pg_typing::resolve::ResolveError::Analysis {
+                code: report.sqlstate,
+                step: report.message,
+            },
+        ));
+    }
+    stmt.analysis()
+}
+
 impl Statement<'_> {
+    fn definition(&self, conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
+        use ast::{AlterTableBody as Alter, Stmt};
+        let empty = BoundStatement::default();
+        let typer = self.typer(&empty);
+        let mut clauses = vec![];
+        let mut bind =
+            |rel: &Relation, expr: &ast::Expr, assignment: Option<(&Column, bool)>| -> Result<()> {
+                turso_core::walk_expr(expr, &mut |e| {
+                    if matches!(
+                        e,
+                        ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::InSelect { .. }
+                    ) {
+                        return Err(crate::error::not_supported("subquery in schema expression"));
+                    }
+                    Ok(turso_core::WalkControl::Continue)
+                })?;
+                let mut expr = expr.clone();
+                conn.bind_definition(
+                    &rel.name,
+                    rel.columns.iter().map(|c| c.name.clone()).collect(),
+                    &mut expr,
+                    self,
+                )?;
+                let mut state = self.state.borrow_mut();
+                state
+                    .bound
+                    .tables
+                    .insert(ast::TableInternalId::SELF_TABLE.into(), (0, rel.clone()));
+                let typer = self.typer(&state.bound);
+                let value = match assignment {
+                    Some((col, default)) => typer.assigned(&expr, col, default),
+                    None => typer.predicate(&expr),
+                }
+                .map_err(analysis_error)?;
+                clauses.push(value);
+                Ok(())
+            };
+        let table = match stmt {
+            Stmt::CreateTable {
+                tbl_name,
+                body:
+                    ast::CreateTableBody::ColumnsAndConstraints {
+                        columns,
+                        constraints,
+                        ..
+                    },
+                ..
+            } => Some((
+                Relation {
+                    name: tbl_name.name.as_str().into(),
+                    ..Default::default()
+                },
+                columns.as_slice(),
+                constraints.as_slice(),
+            )),
+            Stmt::AlterTable(alter) => {
+                let mut r = self.lookup(&alter.name)?;
+                Some(match &alter.body {
+                    Alter::AddColumn(c) => (r, std::slice::from_ref(c), &[][..]),
+                    Alter::AlterColumn { old, new } => {
+                        r.columns.retain(|c| c.name != old.as_str());
+                        (r, std::slice::from_ref(new), &[][..])
+                    }
+                    Alter::AddConstraint(c) => (r, &[][..], std::slice::from_ref(c)),
+                    _ => return Err(crate::error::not_supported("ALTER TABLE expression")),
+                })
+            }
+            Stmt::CreateDomain {
+                base_type,
+                default,
+                constraints,
+                ..
+            } => {
+                let col = typer
+                    .definition_column("value", base_type)
+                    .map_err(analysis_error)?;
+                if let Some(e) = default {
+                    bind(&Relation::default(), e, Some((&col, true)))?;
+                }
+                let r = Relation {
+                    columns: vec![col],
+                    ..Default::default()
+                };
+                for c in constraints {
+                    bind(&r, &c.check, None)?;
+                }
+                None
+            }
+            Stmt::CreatePolicy(policy) => {
+                let r = self.lookup(&policy.tbl_name)?;
+                for e in policy.using_expr.iter().chain(&policy.check_expr) {
+                    bind(&r, e, None)?;
+                }
+                None
+            }
+            _ => unreachable!(),
+        };
+        if let Some((mut r, columns, constraints)) = table {
+            let start = r.columns.len();
+            for c in columns {
+                let declared = c
+                    .col_type
+                    .as_ref()
+                    .ok_or_else(|| crate::error::not_supported("missing column type"))?;
+                r.columns.push(
+                    typer
+                        .definition_column(c.col_name.as_str(), declared)
+                        .map_err(analysis_error)?,
+                );
+            }
+            for (c, col) in columns.iter().zip(&r.columns[start..]) {
+                for constraint in &c.constraints {
+                    use ast::ColumnConstraint::*;
+                    match &constraint.constraint {
+                        Default(e) => bind(&r, e, Some((col, true)))?,
+                        Generated { expr, .. } => bind(&r, expr, Some((col, false)))?,
+                        Check { expr, .. } => bind(&r, expr, None)?,
+                        _ => {}
+                    }
+                }
+            }
+            for c in constraints {
+                if let ast::TableConstraint::Check { expr, .. } = &c.constraint {
+                    bind(&r, expr, None)?;
+                }
+            }
+        }
+        self.state.borrow_mut().completed.clauses = clauses;
+        Ok(())
+    }
+
     fn analysis(&self) -> std::result::Result<Analysis, Error> {
         let mut state = self.state.borrow_mut();
         let State {
