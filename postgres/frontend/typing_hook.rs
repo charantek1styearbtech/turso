@@ -11,7 +11,7 @@ use turso_pg_typing::{Builtins, Catalog, Error, Kind, TypedExpr};
 
 use crate::function_resolution::resolve_error;
 use crate::resolve::PgCatalog;
-use ast::CallSyntax as Syntax;
+use ast::{CallSyntax as Syntax, Quantifier};
 use std::{cell::RefCell, collections::BTreeMap};
 use turso_core::dialect::{
     BoundColumns, StatementTypes, StatementTyping, SubqueryBinder, SubqueryOrigin,
@@ -1360,11 +1360,25 @@ fn lower(
             schema_expr.result = Some(binding.result);
         }
         (
-            Kind::Operator { .. },
+            Kind::Operator { quantifier, .. },
             Expr::FunctionCall {
                 schema_expr, args, ..
             },
         ) => {
+            if let Some(quantifier) = quantifier {
+                let negated = *quantifier == Quantifier::All;
+                if let Some(list) = scalar_array_list(args, negated) {
+                    *expr = list;
+                } else {
+                    schema_expr.result = Some(binding.result);
+                    if negated {
+                        schema_expr.operator = Some("=".into());
+                        *expr =
+                            Expr::Unary(ast::UnaryOperator::Not, Box::new(std::mem::take(expr)));
+                    }
+                }
+                return Ok(());
+            }
             // NOT ILIKE is a single operator. A boolean NOT would reject
             // a set-valued operand and change which ORDER BY keys match.
             if schema_expr.operator.as_deref() == Some("!~~*") {
@@ -1448,6 +1462,29 @@ fn lower(
         _ => {}
     }
     Ok(())
+}
+
+// Keep the executor's scalar comparison rules for a one-dimensional
+// constructor. The array has already coerced each element to its common type.
+fn scalar_array_list(args: &mut [Box<ast::Expr>], not: bool) -> Option<ast::Expr> {
+    use crate::cast_planning::is_array_constructor;
+    let [array, value] = args else { return None };
+    let ast::Expr::FunctionCall {
+        name,
+        args: elements,
+        ..
+    } = &mut **array
+    else {
+        return None;
+    };
+    if name.as_str() != "array" || elements.iter().any(|e| is_array_constructor(e)) {
+        return None;
+    }
+    Some(ast::Expr::InList {
+        lhs: std::mem::take(value),
+        not,
+        rhs: std::mem::take(elements),
+    })
 }
 
 fn coerce_arguments(

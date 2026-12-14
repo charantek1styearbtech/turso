@@ -5346,44 +5346,18 @@ impl PostgreSQLTranslator {
             .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
         let lhs = self.translate_operand(lhs_node)?;
 
-        let is_array_constructor = |element: &pg_query::protobuf::Node| {
-            matches!(
-                element.node,
-                Some(pg_query::protobuf::node::Node::AArrayExpr(_))
-            )
-        };
-        if let Some(pg_query::protobuf::node::Node::AArrayExpr(arr)) = &rhs_node.node {
-            if arr.elements.iter().any(is_array_constructor) {
-                return self.translate_array_membership(lhs, rhs_node, not);
-            }
-            let rhs = arr
-                .elements
-                .iter()
-                .map(|e| Ok(Box::new(self.translate_expr(e)?)))
-                .collect::<Result<Vec<_>, ParseError>>()?;
-            return Ok(ast::Expr::InList {
-                lhs: Box::new(lhs),
-                not,
-                rhs,
-            });
-        }
-
-        self.translate_array_membership(lhs, rhs_node, not)
-    }
-
-    fn translate_array_membership(
-        &self,
-        lhs: ast::Expr,
-        rhs_node: &pg_query::protobuf::Node,
-        not: bool,
-    ) -> Result<ast::Expr, ParseError> {
         let array = self.translate_expr(rhs_node)?;
-        let call = operator_call("=", "array_contains", vec![array, lhs]);
-        Ok(if not {
-            ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
-        } else {
-            call
-        })
+        // A stored expression does not go through statement lowering.
+        // Else keep the operator until the typer has selected its row.
+        if not && self.translating_table_definition.get() {
+            let call = operator_call("=", "array_contains", vec![array, lhs]);
+            return Ok(ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call)));
+        }
+        Ok(operator_call(
+            op_name.as_str(),
+            "array_contains",
+            vec![array, lhs],
+        ))
     }
 
     fn translate_like_expr(
@@ -15242,13 +15216,29 @@ mod tests {
     }
 
     #[test]
-    fn test_eq_any_array_literal_becomes_in_list() {
+    fn test_eq_any_preserves_array_elements() {
         let wc = where_clause_of("SELECT id FROM t WHERE id = ANY(ARRAY[1, 2, 3])");
-        let ast::Expr::InList { not, rhs, .. } = wc else {
-            panic!("Expected InList for = ANY(array literal), got: {wc:?}");
+        assert_array_membership(&wc, "=", 3);
+    }
+
+    fn assert_array_membership(expr: &ast::Expr, op: &str, count: usize) {
+        let ast::Expr::FunctionCall {
+            name,
+            args,
+            schema_expr,
+            ..
+        } = expr
+        else {
+            panic!("expected a scalar array comparison, got {expr:?}");
         };
-        assert!(!not);
-        assert_eq!(rhs.len(), 3);
+        assert_eq!(name.as_str(), "array_contains");
+        assert_eq!(schema_expr.operator.as_deref(), Some(op));
+        assert_eq!(args.len(), 2);
+        assert!(matches!(&*args[1], ast::Expr::Id(id) if id.as_str() == "id"));
+        assert!(
+            matches!(&*args[0], ast::Expr::FunctionCall { name, args, .. }
+            if name.as_str() == "array" && args.len() == count)
+        );
     }
 
     #[test]
@@ -15267,25 +15257,18 @@ mod tests {
     }
 
     #[test]
-    fn test_ne_all_array_literal_becomes_not_in_list() {
+    fn test_ne_all_preserves_array_elements() {
         let wc = where_clause_of("SELECT id FROM t WHERE id <> ALL(ARRAY[1, 2])");
-        let ast::Expr::InList { not, rhs, .. } = wc else {
-            panic!("Expected InList for != ALL(array literal), got: {wc:?}");
-        };
-        assert!(not);
-        assert_eq!(rhs.len(), 2);
+        assert_array_membership(&wc, "<>", 2);
     }
 
     #[test]
-    fn test_ne_all_param_becomes_not_array_contains() {
+    fn test_ne_all_param_preserves_the_operator() {
         let wc = where_clause_of("SELECT id FROM t WHERE id != ALL($1)");
-        let ast::Expr::Unary(ast::UnaryOperator::Not, inner) = wc else {
-            panic!("Expected NOT(...) for != ALL(param), got: {wc:?}");
+        let ast::Expr::FunctionCall { schema_expr, .. } = wc else {
+            panic!("expected a scalar array comparison, got {wc:?}");
         };
-        let ast::Expr::FunctionCall { name, .. } = &*inner else {
-            panic!("Expected FunctionCall under NOT, got: {inner:?}");
-        };
-        assert_eq!(name.as_str(), "array_contains");
+        assert_eq!(schema_expr.operator.as_deref(), Some("<>"));
     }
 
     #[test]
