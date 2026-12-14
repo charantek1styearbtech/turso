@@ -380,3 +380,22 @@ fn refuses_partial_indexes() {
         }
     }
 }
+
+#[test]
+fn analysis_only_syntax_is_not_executable() {
+    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+        let conn = connect_with(mode);
+        for sql in [
+            "SELECT XMLPARSE(DOCUMENT '<root/>')",
+            "SELECT '<'::xml",
+            "SELECT '<x/>'::pg_catalog.xml",
+            "SELECT NULL::xml[]",
+            "SELECT xml_is_well_formed('<x/>')",
+            "SELECT 1 IS DOCUMENT",
+            "CREATE TABLE xml_value(v xml)",
+        ] {
+            let error = conn.execute(sql).expect_err(sql);
+            assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+        }
+    }
+}
