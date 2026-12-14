@@ -185,6 +185,7 @@ pub trait StatementTyping {
         bind: Option<&SubqueryBinder<'_>>,
     ) -> Result<()>;
     fn finish(&self) -> Result<StatementTypes>;
+    fn column_types(&self) -> Result<Vec<ast::Type>>;
     fn analysis_only(&self) -> bool;
     /// Save an execution failure until the enclosing query has a type.
     fn execution_error(&self, error: crate::LimboError) -> Result<()>;

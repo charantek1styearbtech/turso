@@ -92,6 +92,10 @@ pub(crate) fn begin_statement(
             | ast::Stmt::Insert { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::Update(_)
+            | ast::Stmt::CreateTable {
+                body: ast::CreateTableBody::AsSelect(_),
+                ..
+            }
     ) {
         return Ok(None);
     }
@@ -1061,6 +1065,30 @@ impl StatementTyping for Statement<'_> {
             .map_err(analysis_error)
     }
 
+    fn column_types(&self) -> Result<Vec<ast::Type>> {
+        let Source::Session(c) = &self.source else {
+            unreachable!()
+        };
+        let state = self.state.borrow();
+        let signature = state
+            .signature
+            .as_ref()
+            .expect("CREATE TABLE AS query is complete");
+        signature
+            .results
+            .iter()
+            .map(|&ty| {
+                let (registered, array_dimensions) =
+                    crate::typing::registered_type(ty.id, c.source.schema())
+                        .ok_or_else(|| crate::error::not_supported(format!("type {}", ty.id.0)))?;
+                Ok(ast::Type {
+                    name: registered.stored_name().to_owned(),
+                    size: crate::pg_type::column_size(ty)?,
+                    array_dimensions,
+                })
+            })
+            .collect()
+    }
     fn finish(&self) -> Result<StatementTypes> {
         if let Some(signature) = self.state.borrow_mut().signature.take() {
             return Ok(signature);
