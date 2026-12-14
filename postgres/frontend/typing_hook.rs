@@ -4,7 +4,7 @@ use std::sync::Arc;
 use turso_core::schema::Schema;
 use turso_core::{ast, walk_expr_mut, Connection, Result, SymbolTable, WalkControl};
 use turso_pg_parser::ParseError;
-use turso_pg_typing::catalog::Column;
+use turso_pg_typing::catalog::{Column, Relation};
 use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::resolve::{catalog::Subscript, ProcRow, TypeKind, TypeRow};
 use turso_pg_typing::{Builtins, Catalog, Error, Kind, TypedExpr};
@@ -12,6 +12,12 @@ use turso_pg_typing::{Builtins, Catalog, Error, Kind, TypedExpr};
 use crate::catalog::TypingMode;
 use crate::function_resolution::resolve_error;
 use crate::resolve::PgCatalog;
+
+use std::{cell::RefCell, collections::BTreeMap};
+use turso_core::dialect::{
+    BoundColumns, StatementTypes, StatementTyping, SubqueryBinder, SubqueryOrigin,
+};
+use turso_pg_typing::{Analysis, Arm, BoundStatement, Inputs, Place, TypedQuery, Typer};
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
@@ -87,6 +93,482 @@ impl Catalog for RegisteredNames {
 
 #[turso_macros::delegate(to = PgCatalog)]
 impl ResolverCatalog for RegisteredNames {}
+
+enum Source<'a> {
+    Session(SessionCatalog<'a>),
+    Snapshot {
+        catalog: &'a dyn Catalog,
+        inputs: Inputs<'a>,
+    },
+}
+
+struct Statement<'a> {
+    source: Source<'a>,
+    state: RefCell<State>,
+    params: RefCell<BTreeMap<u32, u32>>,
+}
+
+#[derive(Default)]
+struct State {
+    bound: BoundStatement,
+    queries: Vec<Query>,
+    completed: TypedQuery,
+    signature: Option<StatementTypes>,
+    returning: Arm,
+    insert: Vec<Column>,
+    set_values: std::collections::VecDeque<usize>,
+    dml: bool,
+    execution_error: Option<turso_core::LimboError>,
+}
+
+impl State {
+    fn current_arm(&mut self) -> (&mut BoundStatement, &mut Arm) {
+        let arm = self
+            .queries
+            .last_mut()
+            .map_or(&mut self.returning, |q| &mut q.arm);
+        (&mut self.bound, arm)
+    }
+
+    fn new(stmt: &ast::Stmt) -> Self {
+        Self {
+            dml: matches!(
+                stmt,
+                ast::Stmt::Insert { .. } | ast::Stmt::Delete { .. } | ast::Stmt::Update(_)
+            ),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Query {
+    compound: bool,
+    insert: bool,
+    arm: Arm,
+    left: TypedQuery,
+}
+
+fn analysis_error(error: Error) -> turso_core::LimboError {
+    match error {
+        Error::Rejected(e) => resolve_error(&e),
+        Error::Unsupported(reason) => {
+            crate::error::not_supported(format!("query analysis ({reason:?})"))
+        }
+    }
+}
+
+impl Statement<'_> {
+    fn analysis(&self) -> std::result::Result<Analysis, Error> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            bound,
+            returning,
+            completed,
+            dml,
+            ..
+        } = &mut *state;
+        let typer = self.typer(bound);
+        let query = if *dml {
+            let names = vec![String::new(); returning.query.targets.len()];
+            returning.output = true;
+            typer.finish_arm(std::mem::take(returning), names)?
+        } else {
+            std::mem::take(completed)
+        };
+        typer.finish(query)
+    }
+
+    fn typer<'a>(&'a self, bound: &'a BoundStatement) -> Typer<'a> {
+        match &self.source {
+            Source::Session(c) => Typer::new(
+                c,
+                Inputs {
+                    read_literal: Some(c),
+                    ..Default::default()
+                },
+                &self.params,
+                bound,
+            ),
+            Source::Snapshot { catalog, inputs } => {
+                Typer::new(*catalog, *inputs, &self.params, bound)
+            }
+        }
+    }
+
+    fn resolve_operands(
+        &self,
+        expr: &mut ast::Expr,
+        bind: Option<&SubqueryBinder<'_>>,
+        resolve: impl FnOnce(&mut Typer<'_>, &mut Arm, &ast::Expr) -> Result<()>,
+    ) -> Result<()> {
+        let bindings = Bindings::default();
+        let observe = |e: &ast::Expr, node: &TypedExpr, source| bindings.record(e, node, source);
+        self.with_arm(bind, Some(&observe), |typer, arm| resolve(typer, arm, expr))?;
+        if let Some(bind) = bind {
+            bind.restore(expr)?;
+        }
+        self.lower_expression(expr, bindings)
+    }
+
+    fn with_arm<T>(
+        &self,
+        bind: Option<&SubqueryBinder<'_>>,
+        observe: Option<&dyn Fn(&ast::Expr, &TypedExpr, Option<ast::DialectType>)>,
+        resolve: impl FnOnce(&mut Typer<'_>, &mut Arm) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.state.borrow_mut();
+        let bind_query = |id: ast::TableInternalId| {
+            let key = usize::from(id);
+            if !self.state.borrow().bound.subqueries.contains_key(&key) {
+                bind.unwrap().bind(id).map_err(|e| {
+                    let report = crate::error::ErrorReport::from(&e);
+                    Error::Rejected(turso_pg_typing::resolve::ResolveError::Analysis {
+                        code: report.sqlstate,
+                        step: report.message,
+                    })
+                })?;
+            }
+            Ok(self.state.borrow().bound.subqueries[&key].clone())
+        };
+        let analyze = |bound: &BoundStatement, arm: &mut Arm| {
+            let mut typer = self.typer(bound);
+            if matches!(self.source, Source::Session(_)) {
+                typer.observe = observe;
+            }
+            if bind.is_some() {
+                typer.bind_subquery = Some(&bind_query);
+            }
+            resolve(&mut typer, arm)
+        };
+        if bind.is_some() {
+            // Binding a subquery calls back into this statement. Keep the
+            // parent's column depths and release its borrow for the child.
+            let (bound, arm) = state.current_arm();
+            let bound = bound.clone();
+            let mut arm = std::mem::take(arm);
+            drop(state);
+            let output = analyze(&bound, &mut arm)?;
+            state = self.state.borrow_mut();
+            *state.current_arm().1 = arm;
+            Ok(output)
+        } else {
+            let (bound, arm) = state.current_arm();
+            analyze(bound, arm)
+        }
+    }
+
+    fn lower_expression(&self, expr: &mut ast::Expr, bindings: Bindings) -> Result<()> {
+        if let Source::Session(c) = &self.source {
+            if !self.skip_execution() {
+                let result = bindings.lower(
+                    expr,
+                    c.source.schema(),
+                    &c.source.connection().syms.read(),
+                    &self.params.borrow(),
+                );
+                if let Err(error) = result {
+                    return self.execution_error(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_columns(
+        &self,
+        expr: &ast::Expr,
+        bound: &mut BoundStatement,
+        context: &dyn BoundColumns,
+    ) -> Result<()> {
+        turso_core::walk_expr(expr, &mut |node| {
+            if let ast::Expr::Column { table, .. } = node {
+                let (source, depth) = context
+                    .source(*table)
+                    .ok_or_else(|| crate::error::not_supported("unbound table"))?;
+                let id = usize::from(*table);
+                if let Some(kind) = context.join_type(*table) {
+                    bound.joins.insert(id, kind);
+                }
+                if let Some((d, _)) = bound.tables.get_mut(&id) {
+                    *d = depth;
+                } else {
+                    bound
+                        .tables
+                        .insert(id, (depth, self.descriptor(source, *table, context)?));
+                }
+            }
+            Ok(turso_core::WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+
+    fn descriptor(
+        &self,
+        table: &turso_core::schema::Table,
+        id: ast::TableInternalId,
+        context: &dyn BoundColumns,
+    ) -> Result<Relation> {
+        let name = table.name();
+        if !matches!(table, turso_core::schema::Table::FromClauseSubquery(_)) {
+            if let Source::Snapshot { inputs, .. } = &self.source {
+                return inputs
+                    .relations
+                    .iter()
+                    .find(|r| r.name == name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        crate::error::not_supported(format!("missing descriptor for {name}"))
+                    });
+            }
+        }
+        let mut relation = Relation {
+            name: name.into(),
+            ..Default::default()
+        };
+        // FIXME(pg-catalog): Some virtual catalogs omit or reorder columns.
+        // Match pg_attribute by name until all catalogs use overlays that
+        // declare the PostgreSQL types. Then use the bound columns directly.
+        let class = turso_pg_catalog::PG_CLASS
+            .iter()
+            .find(|r| matches!(table, turso_core::schema::Table::Virtual(_)) && r.relname == name);
+        for (idx, c) in table.columns().iter().enumerate() {
+            let column_name = c.name.as_str();
+            let column = if matches!(table, turso_core::schema::Table::FromClauseSubquery(_)) {
+                let ty = context.column_type(id, idx).ok_or_else(|| {
+                    crate::error::not_supported(format!(
+                        "untyped query output {name}.{column_name}"
+                    ))
+                })?;
+                Column {
+                    name: column_name.into(),
+                    ty,
+                    collation: 0,
+                }
+            } else if let Some(a) = class.and_then(|class| {
+                turso_pg_catalog::PG_ATTRIBUTE.iter().find(|a| {
+                    a.attrelid == class.oid && a.attname == column_name && !a.attisdropped
+                })
+            }) {
+                Column {
+                    name: column_name.into(),
+                    ty: ast::DialectType {
+                        id: ast::TypeId(a.atttypid),
+                        modifier: ast::TypeMod(a.atttypmod),
+                    },
+                    collation: a.attcollation,
+                }
+            } else if let Source::Session(catalog) = &self.source {
+                catalog.column(name, c)?
+            } else {
+                return Err(crate::error::not_supported("column metadata"));
+            };
+            relation.columns.push(column);
+        }
+        if let Some(t) = table.btree() {
+            relation.primary_key = t
+                .primary_key_columns
+                .iter()
+                .filter_map(|(name, _)| relation.columns.iter().position(|c| c.name == *name))
+                .collect();
+        }
+        Ok(relation)
+    }
+}
+
+impl Statement<'_> {
+    fn analysis_only(&self) -> bool {
+        matches!(self.source, Source::Snapshot { .. })
+    }
+    fn execution_error(&self, error: turso_core::LimboError) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        use turso_core::LimboError;
+        if state.dml
+            || state.queries.is_empty()
+            || !matches!(
+                error,
+                LimboError::ParseError(_)
+                    | LimboError::NotSupported(_)
+                    | LimboError::InvalidFunctionType { .. }
+                    | LimboError::Dialect(_)
+            )
+        {
+            return Err(error);
+        }
+        state.execution_error.get_or_insert(error);
+        Ok(())
+    }
+    fn skip_execution(&self) -> bool {
+        self.analysis_only() || self.state.borrow().execution_error.is_some()
+    }
+    fn query_depth(&self) -> usize {
+        self.state.borrow().queries.len()
+    }
+    fn binding_error(
+        &self,
+        depth: usize,
+        subquery: bool,
+        error: turso_core::LimboError,
+    ) -> ast::Expr {
+        let report = crate::error::ErrorReport::from(&error);
+        let mut state = self.state.borrow_mut();
+        state.queries.truncate(depth);
+        let errors = &mut state.bound.errors;
+        let index = errors.len();
+        errors.push((
+            subquery,
+            Error::Rejected(turso_pg_typing::resolve::ResolveError::Analysis {
+                code: report.sqlstate,
+                step: report.message,
+            }),
+        ));
+        ast::Expr::BindingError(index)
+    }
+    fn output_name(&self, expr: &ast::Expr) -> Option<String> {
+        let state = self.state.borrow();
+        let typer = self.typer(&state.bound);
+        let name = typer.output_name(expr);
+        (name != "?column?").then(|| name.into())
+    }
+    fn expression_columns(&self, expr: &ast::Expr, context: &dyn BoundColumns) -> Result<()> {
+        self.read_columns(expr, &mut self.state.borrow_mut().bound, context)
+    }
+
+    fn expression(
+        &self,
+        expr: &mut ast::Expr,
+        place: SubqueryOrigin,
+        insert_value: bool,
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()> {
+        use SubqueryOrigin::*;
+        let mut state = self.state.borrow_mut();
+        let is_select = !state.queries.is_empty();
+        // UPDATE FROM binds SET as a SELECT list. In INSERT that scope
+        // belongs to the conflict target, which supplies no SET value.
+        let assignment = !is_select
+            && !insert_value
+            && (matches!(place, DmlSet) || state.insert.is_empty() && matches!(place, SelectList));
+        let place = match place {
+            SelectList if is_select => Place::Target,
+            SelectWhere | DmlWhere => Place::Predicate,
+            SelectHaving => Place::Having,
+            SelectOrderBy => Place::Order,
+            SelectGroupBy => Place::Group,
+            SelectLimitOffset => Place::Limit,
+            DmlReturning => Place::Returning,
+            DmlSet if insert_value => Place::Insert,
+            _ => Place::Assignment,
+        };
+        let start = state.current_arm().1.query.clauses.len();
+        drop(state);
+        self.resolve_operands(expr, bind, |typer, arm, expr| {
+            typer
+                .analyze_bound(arm, place, expr)
+                .map_err(analysis_error)
+        })?;
+        if assignment {
+            let mut state = self.state.borrow_mut();
+            let end = state.current_arm().1.query.clauses.len();
+            state.set_values.extend(start..end);
+        }
+        Ok(())
+    }
+
+    fn window_definitions(
+        &self,
+        expr: &mut ast::Expr,
+        bind: Option<&SubqueryBinder<'_>>,
+    ) -> Result<()> {
+        self.resolve_operands(expr, bind, |typer, arm, expr| {
+            turso_core::walk_expr(expr, &mut |e| {
+                if let ast::Expr::FunctionCall { filter_over, .. }
+                | ast::Expr::FunctionCallStar { filter_over, .. } = e
+                {
+                    if let Some(ast::Over::Window(w)) = filter_over.over_clause.as_deref() {
+                        arm.query
+                            .clauses
+                            .extend(typer.window(w).map_err(analysis_error)?);
+                        return Ok(turso_core::WalkControl::SkipChildren);
+                    }
+                }
+                Ok(turso_core::WalkControl::Continue)
+            })?;
+            Ok(())
+        })
+    }
+
+    fn finish(&self) -> Result<StatementTypes> {
+        if let Some(signature) = self.state.borrow_mut().signature.take() {
+            return Ok(signature);
+        }
+        let result = self.analysis().map_err(analysis_error)?;
+        Ok(StatementTypes {
+            parameters: result.parameters,
+            results: result.query.targets.iter().map(|e| e.ty).collect(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Bindings(RefCell<std::collections::HashMap<*const ast::Expr, Binding>>);
+
+impl Bindings {
+    fn lower(
+        self,
+        expr: &mut ast::Expr,
+        schema: &Schema,
+        syms: &SymbolTable,
+        params: &BTreeMap<u32, u32>,
+    ) -> Result<()> {
+        let mut bindings = self.0.into_inner();
+        turso_core::walk_expr_mut_post(expr, &mut |e| {
+            if let ast::Expr::Parameter(p) = e {
+                if let Some(&ty) = params.get(&p.index.get()).filter(|&&t| t != 705) {
+                    *p = ast::Parameter::declared(p.index, schema_type_name(schema, ty)?);
+                }
+            }
+            if let Some(b) = bindings.remove(&std::ptr::from_ref(e)) {
+                lower(schema, syms, e, &b).map_err(crate::error::sql_parse_error)?;
+            }
+            Ok(())
+        })?;
+        assert!(bindings.is_empty(), "analyzed operand was not lowered");
+        Ok(())
+    }
+
+    fn record(&self, e: &ast::Expr, node: &TypedExpr, source: Option<ast::DialectType>) {
+        // Only the current expression is borrowed. Lower it in postorder so
+        // no parent moves a child before it consumes its type. Generated
+        // operands and copies of a window each have their own identity.
+        let bindings = &self.0;
+        use ast::Expr;
+        if matches!(
+            e,
+            Expr::FunctionCall { .. }
+                | Expr::FunctionCallStar { .. }
+                | Expr::Unary(..)
+                | Expr::Binary(..)
+                | Expr::Cast { .. }
+                | Expr::Collate(..)
+                | Expr::Literal(_)
+        ) {
+            bindings.borrow_mut().insert(
+                std::ptr::from_ref(e),
+                Binding {
+                    kind: node.kind.clone(),
+                    result: node.ty,
+                    inputs: node
+                        .children
+                        .iter()
+                        .map(|c| (c.ty, coercion_source(c)))
+                        .collect(),
+                    source,
+                },
+            );
+        }
+    }
+}
 
 struct Binding {
     kind: Kind,
