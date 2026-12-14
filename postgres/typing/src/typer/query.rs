@@ -813,6 +813,214 @@ impl Typer<'_> {
         Ok(())
     }
 
+    pub fn table_function(
+        &self,
+        name: &str,
+        args: &[Box<Expr>],
+        definitions: &[Vec<(String, ast::Type)>],
+        ordinality: bool,
+        clauses: &mut Vec<TypedExpr>,
+    ) -> Result<Relation> {
+        assert_eq!(args.len(), definitions.len());
+        let mut rel = Relation {
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        let mut level = self.clone();
+        level.expr_context = ExprContext::FromFunction;
+        for (e, fields) in args.iter().zip(definitions) {
+            // transformRangeFunction expands unqualified multi-argument
+            // unnest to one independently resolved pg_catalog call per array.
+            if let Expr::FunctionCall {
+                args,
+                schema_expr,
+                distinctness: None,
+                order_by,
+                filter_over,
+                ..
+            } = e.as_ref()
+            {
+                if args.len() > 1
+                    && order_by.is_empty()
+                    && filter_over.filter_clause.is_none()
+                    && filter_over.over_clause.is_none()
+                    && matches!(schema_expr.syntax.as_deref(),Some(Syntax::Function{name,variadic:false}) if name==&["unnest"])
+                {
+                    if !fields.is_empty() {
+                        return Err(reject(
+                            "42601",
+                            "column definitions on multi-argument unnest",
+                        ));
+                    }
+                    for arg in args {
+                        let value = level.typed(arg)?;
+                        let call = level.function_call(
+                            &["pg_catalog".into(), "unnest".into()],
+                            vec![value],
+                            Default::default(),
+                        )?;
+                        if call.children.iter().any(TypedExpr::has_set) {
+                            return Err(reject("0A000", "nested set in FROM"));
+                        }
+                        self.project_function(&mut rel, &call, "unnest".into())?;
+                        clauses.push(call);
+                    }
+                    continue;
+                }
+            }
+            let call = level.typed(e)?;
+            if call.has_aggregate() {
+                return Err(reject("42803", "aggregate in FROM"));
+            }
+            if call.has_window() {
+                return Err(reject("42P20", "window in FROM"));
+            }
+            // transformRangeFunction allows a set only at the top
+            // level of the FROM item. A subquery starts a new level.
+            if call.children.iter().any(TypedExpr::has_set) {
+                return Err(reject("0A000", "nested set in FROM"));
+            }
+            if !fields.is_empty() {
+                if call.oid() != RECORDOID
+                    || matches!(call.kind, Kind::Function {oid,..} if !self.catalog.output_parameters(oid).is_empty())
+                {
+                    return Err(reject("42601", "redundant column definition list"));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for (label, name) in fields {
+                    if !seen.insert(label) {
+                        return Err(reject("42701", "duplicate record column"));
+                    }
+                    let ty = self.named_type(name)?;
+                    rel.columns.push(Column {
+                        name: label.clone(),
+                        ty,
+                        collation: self.type_row(i64::from(ty.id.0))?.collation,
+                    });
+                }
+                clauses.push(call);
+                continue;
+            }
+            let label = if args.len() == 1 {
+                rel.name.clone()
+            } else {
+                self.output_name(e).into()
+            };
+            self.project_function(&mut rel, &call, label)?;
+            clauses.push(call);
+        }
+        if ordinality {
+            rel.columns.push(Column {
+                name: "ordinality".into(),
+                ty: ty(20),
+                collation: 0,
+            });
+        }
+        Ok(rel)
+    }
+    /// Resolve a table function against the types of the arguments that
+    /// core bound before adding the function to the join.
+    pub fn project_call(&self, rel: &mut Relation, args: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let call = self.function_call(std::slice::from_ref(&rel.name), args, Default::default())?;
+        let label = rel.name.clone();
+        self.project_function(rel, &call, label)?;
+        Ok(call)
+    }
+
+    fn project_function(&self, rel: &mut Relation, call: &TypedExpr, label: String) -> Result<()> {
+        if let Kind::Function { oid, .. } = call.kind {
+            if call.oid() == RECORDOID {
+                let outputs = self.catalog.output_parameters(oid);
+                if outputs.is_empty() {
+                    return Err(reject("42601", "record column definition list"));
+                }
+                for (i, (name, field_oid)) in outputs.into_iter().enumerate() {
+                    let field = i64::from(field_oid);
+                    rel.columns.push(Column {
+                        name: if name.is_empty() {
+                            format!("column{}", i + 1)
+                        } else {
+                            name
+                        },
+                        ty: ty(field),
+                        collation: self.type_row(field)?.collation,
+                    });
+                }
+                return Ok(());
+            }
+        }
+        if let Some(composite) = self.relations.iter().find(|r| r.row_type == call.ty.id.0) {
+            rel.columns.extend(composite.columns.clone());
+        } else {
+            rel.columns.push(Column {
+                name: label,
+                ty: call.ty,
+                collation: call.collation,
+            });
+        }
+        Ok(())
+    }
+
+    fn table_sample(
+        &self,
+        method: &[String],
+        args: &[Box<Expr>],
+        repeatable: bool,
+    ) -> Result<TypedExpr> {
+        let missing = || reject("42704", "TABLESAMPLE method");
+        let (name, path) = self.lookup(method).map_err(|err| match err {
+            Error::Rejected(e) if e.sqlstate() == "3F000" => missing(),
+            other => other,
+        })?;
+        let handlers = self.catalog.pg_proc(name);
+        let handler = path
+            .iter()
+            .find_map(|ns| {
+                handlers
+                    .iter()
+                    .find(|p| p.namespace == *ns && p.arg_types == [INTERNALOID])
+            })
+            .ok_or_else(missing)?;
+        if handler.result
+            != self
+                .catalog
+                .pg_type_oid("tsm_handler")
+                .ok_or(Unsupported::TypeName)?
+        {
+            return Err(reject("42809", "TABLESAMPLE handler type"));
+        }
+        // FIXME(pg-tablesample): SYSTEM and BERNOULLI both take one float4
+        // and support REPEATABLE. An injectable TsmRoutine descriptor would
+        // supply the argument types and repeatability of extension methods.
+        if handler.namespace != PG_CATALOG_NAMESPACE || !matches!(name, "system" | "bernoulli") {
+            return Err(Unsupported::Node("sampling method metadata").into());
+        }
+        if args.len() != 1 + usize::from(repeatable) {
+            return Err(reject("2202H", "TABLESAMPLE argument count"));
+        }
+        let mut level = self.clone();
+        level.expr_context = ExprContext::FromFunction;
+
+        let mut children = Vec::new();
+        for (arg, oid) in args.iter().zip([700, 701]) {
+            let value = level.typed(arg)?;
+            if value.has_aggregate() {
+                return Err(reject("42803", "aggregate in TABLESAMPLE"));
+            }
+            if value.has_window() {
+                return Err(reject("42P20", "window in TABLESAMPLE"));
+            }
+            children.push(level.specific_type(value, oid)?);
+        }
+        self.node(
+            Kind::TableSample {
+                handler: handler.oid as u32,
+            },
+            handler.result,
+            children,
+        )
+    }
+
     pub fn output_name<'b>(&'b self, e: &'b Expr) -> &'b str {
         match e {
             Expr::Id(n) | Expr::Qualified(_, n) | Expr::DoublyQualified(_, _, n) => n.as_str(),
@@ -841,6 +1049,18 @@ impl Typer<'_> {
         }
     }
 
+    pub fn sample(
+        &self,
+        rel: &Relation,
+        method: &[String],
+        args: &[Box<Expr>],
+        repeatable: bool,
+    ) -> Result<TypedExpr> {
+        if !matches!(rel.relkind, Some('r' | 'm' | 'p')) {
+            return Err(reject("0A000", "TABLESAMPLE relation"));
+        }
+        self.table_sample(method, args, repeatable)
+    }
     pub fn order_target(&self, value: TypedExpr, expr: &Expr) -> Result<()> {
         self.check_sort_operator(expr, &self.output(value)?)?;
         self.check_sort_collations()
