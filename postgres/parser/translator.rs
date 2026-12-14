@@ -126,6 +126,7 @@ impl TranslateResult {
 pub struct PostgreSQLTranslator {
     /// A statement can have a type even if the engine cannot run it.
     execution_error: std::cell::RefCell<Option<ParseError>>,
+    translating_window: std::cell::Cell<bool>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_name` of the translation.
@@ -4111,6 +4112,10 @@ impl PostgreSQLTranslator {
             Some(Node::JsonObjectConstructor(o)) => self.json_object(o),
             Some(Node::JsonArrayConstructor(a)) => self.json_array(a),
             Some(Node::JsonValueExpr(v)) => self.json_value(v),
+            Some(Node::GroupingFunc(g)) => {
+                self.require_execution(Err(ParseError::not_supported("GROUPING")));
+                Ok(self.syntax_expr(ast::CallSyntax::Grouping, self.arguments(&g.args)?))
+            }
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
             }
@@ -4403,11 +4408,11 @@ impl PostgreSQLTranslator {
         // The engine reads a one-element row value as a parenthesized scalar,
         // so ROW(1) = 1 would be true where PostgreSQL rejects it.
         if row.args.len() < 2 {
-            return Err(ParseError::not_supported(
+            self.require_execution(Err(ParseError::not_supported(
                 "a ROW constructor with fewer than two values",
-            ));
+            )));
         }
-        self.translate_row(row)
+        Ok(self.syntax_expr(ast::CallSyntax::Row, self.arguments(&row.args)?))
     }
 
     /// Translates an IS [NOT] NULL test.
@@ -5325,8 +5330,10 @@ impl PostgreSQLTranslator {
             return Ok(ast::Over::Name(exact_name(&window_def.name)));
         }
 
-        let window = self.translate_window_spec(window_def)?;
-        Ok(ast::Over::Window(window))
+        let outer = self.translating_window.replace(true);
+        let window = self.translate_window_spec(window_def);
+        self.translating_window.set(outer);
+        window.map(ast::Over::Window)
     }
 
     /// Translate a WindowDef protobuf into an ast::Window (shared by both
@@ -5535,7 +5542,7 @@ impl PostgreSQLTranslator {
 
         let exprs: Vec<Box<ast::Expr>> = group_clause
             .iter()
-            .map(|node| Ok(Box::new(self.translate_expr(node)?)))
+            .map(|node| self.grouping_expr(node).map(Box::new))
             .collect::<Result<Vec<_>, ParseError>>()?;
 
         let having = if let Some(having_node) = having_clause {
@@ -6204,7 +6211,7 @@ impl PostgreSQLTranslator {
         for node in sort_clause {
             match &node.node {
                 Some(pg_query::protobuf::node::Node::SortBy(sort_by)) => {
-                    let expr = if let Some(ref sort_node) = sort_by.node {
+                    let mut expr = if let Some(ref sort_node) = sort_by.node {
                         Box::new(self.translate_expr(sort_node)?)
                     } else {
                         return Err(ParseError::internal_error(
@@ -6221,16 +6228,24 @@ impl PostgreSQLTranslator {
                                 Some("<") => Some(ast::SortOrder::Asc),
                                 Some(">") => Some(ast::SortOrder::Desc),
                                 _ => {
-                                    return Err(ParseError::not_supported(
+                                    self.require_execution(Err(ParseError::not_supported(
                                         "ORDER BY ... USING operator",
-                                    ))
+                                    )));
+                                    expr = Box::new(
+                                        self.syntax_expr(ast::CallSyntax::Sort(names), vec![*expr]),
+                                    );
+                                    None
                                 }
                             }
                         }
                         _ => None, // Default or undefined
                     };
 
-                    let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
+                    let nulls = if self.translating_window.get() {
+                        Self::explicit_nulls_order(sort_by.sortby_nulls)
+                    } else {
+                        Self::translate_nulls_order(sort_by.sortby_nulls, order)
+                    };
                     sorted_columns.push(ast::SortedColumn { expr, order, nulls });
                 }
                 _ => {
@@ -6247,12 +6262,18 @@ impl PostgreSQLTranslator {
     /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
     /// PostgreSQL's default: NULLs last for ASC and first for DESC.
     fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        Self::explicit_nulls_order(nulls).or_else(|| {
+            Some(Self::postgres_default_nulls_order(
+                order.unwrap_or(ast::SortOrder::Asc),
+            ))
+        })
+    }
+
+    fn explicit_nulls_order(nulls: i32) -> Option<ast::NullsOrder> {
         match pg_query::protobuf::SortByNulls::try_from(nulls) {
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-            _ => Some(Self::postgres_default_nulls_order(
-                order.unwrap_or(ast::SortOrder::Asc),
-            )),
+            _ => None,
         }
     }
 

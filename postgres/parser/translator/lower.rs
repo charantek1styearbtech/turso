@@ -264,6 +264,19 @@ impl PostgreSQLTranslator {
     }
 
     pub(super) fn lower_expr(&self, expr: &mut Expr) -> Result<()> {
+        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+            expr
+        {
+            if let Some(ast::Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
+                for term in &mut window.order_by {
+                    term.nulls.get_or_insert_with(|| {
+                        Self::postgres_default_nulls_order(
+                            term.order.unwrap_or(ast::SortOrder::Asc),
+                        )
+                    });
+                }
+            }
+        }
         ast::for_each_child_mut(expr, &mut |child| self.lower_expr(child))?;
         match expr {
             Expr::Subquery(select) | Expr::Exists(select) | Expr::InSelect { rhs: select, .. } => {
@@ -365,9 +378,11 @@ impl PostgreSQLTranslator {
                     })
                 }
             }
+            Row | GroupingSet(ast::GroupingSetKind::Simple) => {
+                Expr::Parenthesized(std::mem::take(args))
+            }
             SqlValue(op, precision) => lower_sql_value(op, precision)?,
             Json(_)
-            | Row
             | JsonValue(_)
             | GroupingSet(_)
             | Grouping

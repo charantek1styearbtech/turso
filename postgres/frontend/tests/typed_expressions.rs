@@ -392,6 +392,7 @@ fn analysis_only_syntax_is_not_executable() {
             "SELECT a.z FROM t AS a(z)",
             "CREATE DOMAIN d AS int[] CHECK (VALUE[1] > 0)",
             "CREATE DOMAIN d AS varchar(4) DEFAULT 'test'",
+            "SELECT 1 FROM t GROUP BY GROUPING SETS ((n),())",
             "SELECT XMLPARSE(DOCUMENT '<root/>')",
             "SELECT '<'::xml",
             "SELECT '<x/>'::pg_catalog.xml",

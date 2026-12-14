@@ -5,7 +5,7 @@ use super::{
 };
 use pg_query::protobuf::{self as pg, node::Node};
 
-use ast::{CallSyntax as Syntax, JsonConstructor, JsonKind, JsonOutput};
+use ast::{CallSyntax as Syntax, GroupingSetKind, JsonConstructor, JsonKind, JsonOutput};
 impl PostgreSQLTranslator {
     pub(super) fn json_object(
         &self,
@@ -124,6 +124,36 @@ impl PostgreSQLTranslator {
             Syntax::JsonValue(json_format(value.format.unwrap())),
             vec![raw],
         ))
+    }
+
+    pub(super) fn grouping_expr(&self, node: &pg::Node) -> Result<ast::Expr, ParseError> {
+        let (kind, items) = match node.node.as_ref() {
+            Some(Node::GroupingSet(g)) => (
+                match g.kind() {
+                    pg::GroupingSetKind::GroupingSetEmpty => GroupingSetKind::Empty,
+                    pg::GroupingSetKind::GroupingSetSimple => GroupingSetKind::Simple,
+                    pg::GroupingSetKind::GroupingSetCube => GroupingSetKind::Cube,
+                    pg::GroupingSetKind::GroupingSetRollup => GroupingSetKind::Rollup,
+                    pg::GroupingSetKind::GroupingSetSets => GroupingSetKind::Sets,
+                    pg::GroupingSetKind::Undefined => unreachable!("invalid grouping set"),
+                },
+                &g.content,
+            ),
+            // flatten_grouping_sets treats (x,y) as two keys but ROW(x,y)
+            // as one composite expression.
+            Some(Node::RowExpr(r)) if r.row_format() == pg::CoercionForm::CoerceImplicitCast => {
+                (GroupingSetKind::Simple, &r.args)
+            }
+            _ => return self.translate_expr(node),
+        };
+        if !matches!(node.node, Some(Node::RowExpr(_))) {
+            self.require_execution(Err(ParseError::not_supported("grouping sets")));
+        }
+        let args = items
+            .iter()
+            .map(|n| self.grouping_expr(n))
+            .collect::<Result<_, _>>()?;
+        Ok(self.syntax_expr(Syntax::GroupingSet(kind), args))
     }
 
     pub(super) fn syntax_expr(&self, syntax: Syntax, args: Vec<ast::Expr>) -> ast::Expr {
@@ -259,6 +289,7 @@ fn preparation_checks_cannot_change_the_next_translation() {
     for sql in [
         "SELECT 1 > ALL (SELECT 2)",
         "SELECT current_timestamp(2)",
+        "SELECT ROW(1)",
         "SELECT 1 AS n FROM pg_class AS c(x)",
         "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
         "SELECT ARRAY[1,2] OPERATOR(app.||) ARRAY[3]",
