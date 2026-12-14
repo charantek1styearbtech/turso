@@ -498,6 +498,11 @@ fn prepare_update_plan(
             vec![returning_target],
             read_scope_tables.outer_query_refs().to_vec(),
         );
+        if resolver.statement.is_some_and(|s| s.analysis_only()) {
+            for t in &read_scope_tables.joined_tables()[1..] {
+                returning_table_references.add_joined_table(t.clone());
+            }
+        }
         plan_subqueries_from_returning(
             program,
             &mut non_from_clause_subqueries,
@@ -857,6 +862,7 @@ fn collect_update_set_clauses(
         let values = split_update_set_values(expr, set.col_names.len())?;
 
         for (col_name, mut expr) in set.col_names.iter().zip(values) {
+            let default = matches!(expr.as_ref(), Expr::Default);
             let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {
@@ -864,7 +870,7 @@ fn collect_update_set_clauses(
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
                     col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
+                    if default {
                         expr = column_default_expr(col, table.is_strict(), resolver)?;
                     }
                     *idx
@@ -877,6 +883,14 @@ fn collect_update_set_clauses(
                 },
             };
 
+            if let Some(typing) = resolver.statement {
+                typing.update_column(
+                    table,
+                    col_index,
+                    set_clauses.iter().any(|set| set.column_index == col_index),
+                    default,
+                )?;
+            }
             match set_clauses
                 .iter_mut()
                 .find(|set| set.column_index == col_index)
