@@ -3,10 +3,75 @@ use super::{
     ast, extract_key_columns, function_call, type_name_integer_typmods,
     type_size_of_modifiers, ParseError, PostgreSQLTranslator,
 };
-use pg_query::protobuf as pg;
+use pg_query::protobuf::{self as pg, node::Node};
 
 use ast::{CallSyntax as Syntax, JsonKind};
 impl PostgreSQLTranslator {
+    pub(super) fn translate_indirection(
+        &self,
+        ind: &pg::AIndirection,
+    ) -> Result<ast::Expr, ParseError> {
+        let arg = ind
+            .arg
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
+        let mut base = self.translate_expr(arg)?;
+        if matches!(arg.node, Some(Node::AIndirection(_))) {
+            base = ast::Expr::Parenthesized(vec![Box::new(base)]);
+        }
+        self.require_execution(super::check_array_subscripts(&ind.indirection));
+        let mut parts = ind.indirection.iter().peekable();
+        while let Some(step) = parts.peek() {
+            if matches!(step.node, Some(Node::AStar(_))) {
+                self.require_execution(Err(ParseError::not_supported("row expansion")));
+                base = self.syntax_expr(Syntax::ExpandRow, vec![base]);
+                parts.next();
+                continue;
+            }
+            if let Some(Node::String(field)) = &step.node {
+                base = super::field_access(&field.sval, base);
+                parts.next();
+                continue;
+            }
+            let mut args = vec![base];
+            let mut dimensions = 0;
+            let slice = parts
+                .clone()
+                .map_while(|step| match &step.node {
+                    Some(Node::AIndices(i)) => Some(i.is_slice),
+                    _ => None,
+                })
+                .any(|s| s);
+            while let Some(Some(Node::AIndices(i))) = parts.peek().map(|p| p.node.as_ref()) {
+                dimensions += 1;
+                if slice {
+                    if !i.is_slice {
+                        args.push(ast::Expr::Literal(ast::Literal::Numeric("1".into())));
+                    } else if i.lidx.is_none() {
+                        self.require_execution(Err(ParseError::sqlstate(
+                            super::SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            "Array slice missing lower index",
+                        )));
+                    } else if i.uidx.is_none() {
+                        self.require_execution(Err(ParseError::sqlstate(
+                            super::SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            "Array slice missing upper index",
+                        )));
+                    }
+                }
+                for idx in i.lidx.iter().chain(&i.uidx) {
+                    args.push(self.translate_expr(idx)?);
+                }
+                parts.next();
+            }
+            if dimensions == 0 {
+                return Err(ParseError::not_supported("indirection step"));
+            }
+            base = self.syntax_expr(Syntax::Subscripts { slice, dimensions }, args);
+        }
+        Ok(base)
+    }
+
     pub(super) fn syntax_expr(&self, syntax: Syntax, args: Vec<ast::Expr>) -> ast::Expr {
         let label = match &syntax {
             Syntax::Function { name, .. }

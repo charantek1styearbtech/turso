@@ -388,6 +388,7 @@ fn analysis_only_syntax_is_not_executable() {
     for mode in [TypingMode::Fallback, TypingMode::Strict] {
         let conn = connect_with(mode);
         for sql in [
+            "SELECT (ROW(1,2)).*",
             "SELECT a.z FROM t AS a(z)",
             "CREATE DOMAIN d AS int[] CHECK (VALUE[1] > 0)",
             "CREATE DOMAIN d AS varchar(4) DEFAULT 'test'",

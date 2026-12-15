@@ -354,9 +354,19 @@ impl PostgreSQLTranslator {
                 let lhs = *args.pop().expect("left operand");
                 Self::lower_comparison(&names, quantifier, lhs, select)?
             }
+            Subscripts { slice, .. } => {
+                let mut operands = std::mem::take(args).into_iter().map(|e| *e);
+                if slice {
+                    super::function_call("array_slice", operands.collect())
+                } else {
+                    let base = operands.next().expect("subscript base");
+                    operands.fold(base, |e, i| {
+                        super::function_call("array_element", vec![e, i])
+                    })
+                }
+            }
             SqlValue(op, precision) => lower_sql_value(op, precision)?,
             Json(_)
-            | Subscripts { .. }
             | Row
             | JsonValue(_)
             | GroupingSet(_)
