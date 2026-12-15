@@ -1004,6 +1004,7 @@ impl Catalog for PostgresCatalog {
                 // those of its indexes.
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(table.namespace, table.name);
+                    crate::constraints::emit_dropped_table(program, ctx.schema, table_oid)?;
                     rows.dropped_relation(program, table.namespace, table.name)?;
                     for index in table.indexes {
                         rows.dropped_relation(program, table.namespace, index)?;
@@ -1085,31 +1086,51 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             // PostgreSQL names the index of a UNIQUE constraint after the
-            // constraint. A foreign key and a CHECK have no class row.
+            // constraint. A foreign key and a CHECK have no class row. Each
+            // constraint has a row in pg_constraint.
             CatalogCmd::AddConstraint(constraint) => {
                 let name = constraint
                     .constraint_name
                     .expect("the PostgreSQL translator names each constraint that it adds");
-                if let Some(index) = constraint.automatic_index {
-                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                        let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                    let mut key = None;
+                    if let Some(index) = constraint.automatic_index {
                         let set = constraint
                             .unique_set
                             .expect("a new UNIQUE constraint with an index has its set");
-                        rows.new_relation(
-                            program,
-                            NewRelation {
-                                namespace: constraint.namespace,
-                                name,
-                                engine_name: Some(&index.name),
-                                kind: NewRelationKind::Index {
-                                    table: constraint.name,
-                                    indexed_table: IndexedTable::Oid(table_oid),
-                                    row: new_index_of_unique_set(constraint.table, set),
+                        let row = new_index_of_unique_set(constraint.table, set);
+                        let index_oid_reg = rows
+                            .new_relation(
+                                program,
+                                NewRelation {
+                                    namespace: constraint.namespace,
+                                    name,
+                                    engine_name: Some(&index.name),
+                                    kind: NewRelationKind::Index {
+                                        table: constraint.name,
+                                        indexed_table: IndexedTable::Oid(table_oid),
+                                        row: row.clone(),
+                                    },
                                 },
-                            },
-                        )?;
+                            )?
+                            .expect("the index of a constraint of a user table has a class row");
+                        key = Some((row, index_oid_reg));
                     }
+                    refuse_constraint_name_of_table(
+                        ctx,
+                        constraint.namespace,
+                        constraint.table,
+                        name,
+                    )?;
+                    crate::constraints::emit_added_constraint(
+                        program,
+                        ctx,
+                        constraint,
+                        table_oid,
+                        key.as_ref().map(|(row, oid_reg)| (row, *oid_reg)),
+                    )?;
+                    return Ok(());
                 }
                 // As in PostgreSQL, this check comes after the check of the
                 // index name.
@@ -1137,6 +1158,7 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
                 emit_indkey_after_dropped_column(program, ctx, column)?;
+                crate::constraints::emit_dropped_column(program, ctx.schema, column)?;
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
@@ -1248,7 +1270,6 @@ fn refuse_constraint_name_of_table(
     }
     let (_, of_table) = crate::catalog::pg_constraint_name_use(
         ctx.connection,
-        &std::cell::OnceCell::new(),
         namespace,
         table.name.as_str(),
         name,
@@ -1404,6 +1425,9 @@ fn emit_new_table_rows(
     let btree = table.table;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    // The name of each PRIMARY KEY and UNIQUE constraint, with its index
+    // and the register of the oid of the index.
+    let mut constraint_keys = Vec::new();
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
                          engine_name: Option<&str>,
@@ -1411,19 +1435,32 @@ fn emit_new_table_rows(
      -> turso_core::Result<()> {
         let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
-        rows.new_relation(
-            program,
-            NewRelation {
-                namespace: table.namespace,
-                name: &name,
-                engine_name,
-                kind: NewRelationKind::Index {
-                    table: table.name,
-                    indexed_table: IndexedTable::Register(table_oid_reg),
-                    row: index,
+        let index_oid_reg = rows
+            .new_relation(
+                program,
+                NewRelation {
+                    namespace: table.namespace,
+                    name: &name,
+                    engine_name,
+                    kind: NewRelationKind::Index {
+                        table: table.name,
+                        indexed_table: IndexedTable::Register(table_oid_reg),
+                        row: index.clone(),
+                    },
                 },
-            },
+            )?
+            .expect("the index of a constraint of a user table has a class row");
+        // PostgreSQL makes the constraint of an index after the index.
+        crate::constraints::emit_new_key(
+            program,
+            rows.ctx,
+            table.namespace,
+            &name,
+            table_oid_reg,
+            &index,
+            index_oid_reg,
         )?;
+        constraint_keys.push((name, index, index_oid_reg));
         Ok(())
     };
     let mut keys: Vec<(ConstraintKey<'_>, Option<&str>, NewIndex)> = Vec::new();
@@ -1465,10 +1502,17 @@ fn emit_new_table_rows(
     // So the primary key index has the lowest oid and gets its name first.
     // A foreign key uses the index with the lowest oid that matches.
     keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
+    crate::constraints::emit_new_table_checks(program, rows.ctx, table, table_oid_reg)?;
     for (key, engine_name, index) in keys {
         new_index(program, key, engine_name, index)?;
     }
-    Ok(())
+    crate::constraints::emit_new_table_foreign_keys(
+        program,
+        rows.ctx,
+        table,
+        table_oid_reg,
+        &constraint_keys,
+    )
 }
 
 /// What `pg_index` says about the index of the constraint `set` of `table`.

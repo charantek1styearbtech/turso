@@ -1,7 +1,7 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], the roles of [`crate::roles`]
+//! [`crate::policies`], the constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
@@ -16,6 +16,7 @@ use turso_core::{
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::constraints::{self, ConstraintCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -25,6 +26,7 @@ use crate::roles::{self, RoleCatalog};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
+    pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
@@ -55,6 +57,7 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    constraints: ConstraintCatalog,
     roles: RoleCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
@@ -74,6 +77,8 @@ enum Table {
     Indexes,
     /// `pg_policy`, for the policies of each table.
     Policies,
+    /// `pg_constraint`, for the constraints of each table.
+    Constraints,
     Roles,
     Memberships,
     Functions,
@@ -81,10 +86,11 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 7] = [
+    const ALL: [Table; 8] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Constraints,
         Table::Roles,
         Table::Memberships,
         Table::Functions,
@@ -98,6 +104,7 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
@@ -141,6 +148,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
@@ -157,6 +165,7 @@ impl SchemaStateRows {
         let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
+            constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),

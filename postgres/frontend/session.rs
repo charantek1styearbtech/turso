@@ -674,9 +674,6 @@ fn translate_statement<'a>(
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
-    // The translator can ask about several constraint names. pg_constraint does
-    // not change during the translation, so the session reads it only once.
-    let constraint_rows = std::cell::OnceCell::new();
     let translator = PostgreSQLTranslator::new()
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
@@ -690,7 +687,7 @@ fn translate_statement<'a>(
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
-            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+            constraint_name_use(&conn_for_constraints, schema, table, name)
         })
         .with_repeated_unique_column_check();
     let translated = translator
@@ -2159,10 +2156,8 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
 /// a constraint, or of a constraint of `table` itself. PostgreSQL refuses a
 /// constraint name that ALTER TABLE ADD CONSTRAINT gives if the name is already
 /// in use. If the statement gives no name, PostgreSQL chooses a free name.
-/// `constraint_rows` keeps the rows of pg_constraint after the first read.
 fn constraint_name_use(
     conn: &Arc<Connection>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
     schema: Option<&str>,
     table: &str,
     name: &str,
@@ -2174,13 +2169,7 @@ fn constraint_name_use(
     let relation = class_name_is_taken(conn, &namespace, name);
     // pg_constraint lists the constraints of the main database only.
     let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
-        crate::catalog::pg_constraint_name_use(
-            conn,
-            constraint_rows,
-            namespace.target.id,
-            table,
-            name,
-        )
+        crate::catalog::pg_constraint_name_use(conn, namespace.target.id, table, name)
     } else {
         (false, false)
     };
