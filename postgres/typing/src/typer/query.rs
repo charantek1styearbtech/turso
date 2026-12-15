@@ -645,6 +645,8 @@ pub struct Arm {
     pub fields: Vec<(String, ast::DialectType)>,
     pub row_start: usize,
     pub sort_conflict: bool,
+    /// ORDER BY and DISTINCT ON terms in the order core bound them.
+    pub sort_keys: Vec<usize>,
 }
 
 impl Arm {
@@ -775,6 +777,7 @@ impl Typer<'_> {
                         return Err(reject("42P10", "ORDER BY of SELECT DISTINCT"));
                     }
                 }
+                arm.sort_keys.push(q.clauses.len());
                 q.clauses.push(e);
             }
             Place::Limit => {
@@ -1097,9 +1100,13 @@ impl Typer<'_> {
         )
     }
 
-    pub fn order_target(&self, value: TypedExpr, expr: &Expr) -> Result<()> {
-        self.check_sort_operator(expr, &self.output(value)?)?;
-        self.check_sort_collations()
+    pub fn order_target(&self, arm: &mut Arm, index: usize, expr: &Expr) -> Result<()> {
+        let value = self.output(arm.query.targets[index].clone())?;
+        self.check_sort_operator(expr, &value)?;
+        arm.sort_conflict |= self.sort_conflict.replace(false);
+        arm.sort_keys.push(arm.query.clauses.len());
+        arm.query.clauses.push(value);
+        Ok(())
     }
 
     pub fn assign(&self, input: TypedExpr, column: &Column) -> Result<TypedExpr> {
