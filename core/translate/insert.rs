@@ -1805,7 +1805,6 @@ fn resolve_upserts(
                 table,
                 ctx,
                 insertion,
-                sets.as_slice(),
                 &set_column_names,
                 where_clause.as_deref(),
                 do_update,
