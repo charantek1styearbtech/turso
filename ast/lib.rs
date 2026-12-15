@@ -994,6 +994,25 @@ pub enum SubqueryType {
 }
 
 impl Expr {
+    /// The type on the node itself, independent of a table scope.
+    pub fn dialect_type(&self) -> Option<DialectType> {
+        match self {
+            Self::Cast {
+                binding: Some(binding),
+                ..
+            } => Some(binding.result),
+            Self::TypedConst { ty, .. } => Some(*ty),
+            Self::FunctionCall { schema_expr, .. } | Self::FunctionCallStar { schema_expr, .. } => {
+                schema_expr.result
+            }
+            Self::TypedCall { result, .. } => Some(DialectType {
+                id: *result,
+                modifier: TypeMod::NONE,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn into_boxed(self) -> Box<Expr> {
         Box::new(self)
     }
