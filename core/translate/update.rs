@@ -433,7 +433,8 @@ fn prepare_update_plan(
 
     let mut bind_set = |program: &mut ProgramBuilder,
                         tables: &mut TableReferences,
-                        subqueries: &mut Vec<_>|
+                        select: &mut Vec<_>,
+                        other: &mut Vec<_>|
      -> crate::Result<_> {
         // SQLite binds the SET values of UPDATE ... FROM as the result columns of
         // a SELECT over the target and the FROM tables (update.c,
@@ -472,7 +473,7 @@ fn prepare_update_plan(
         let set_aggregates = query.aggregates.take();
         plan_bound_update_subqueries(
             program,
-            subqueries,
+            if is_update_from { select } else { other },
             tables,
             body.sets.iter_mut().map(|set| set.expr.as_mut()),
             query.subqueries.take(),
@@ -523,59 +524,73 @@ fn prepare_update_plan(
                 resolver,
             )
         };
-    let bind_where =
-        |program: &mut ProgramBuilder, tables: &mut TableReferences, subqueries: &mut Vec<_>| {
-            // As in SQLite, WHERE cannot name a RETURNING alias.
-            let where_terms_from_on = where_clause.len();
-            parse_where(
-                body.where_clause,
-                tables,
-                &where_scope,
-                &mut where_clause,
-                resolver,
-                program,
-                connection,
-            )?;
-            append_vtab_predicates_to_where_clause(
-                &mut vtab_predicates,
-                tables,
-                &where_scope,
-                &mut where_clause,
-                resolver,
-                program,
-                connection,
-            )?;
-            plan_bound_update_subqueries(
-                program,
-                subqueries,
-                tables,
-                where_clause[where_terms_from_on..]
-                    .iter_mut()
-                    .map(|term| &mut term.expr),
-                query.subqueries.take(),
-                resolver,
-            )
-        };
-    let (mut set_clauses, set_aggregates) = bind_set(
-        program,
-        &mut read_scope_tables,
-        if is_update_from {
-            &mut select_subqueries
-        } else {
-            &mut non_from_clause_subqueries
-        },
-    )?;
-    let result_columns =
-        bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
-    bind_where(
-        program,
-        &mut read_scope_tables,
-        if is_update_from {
-            &mut select_subqueries
-        } else {
-            &mut non_from_clause_subqueries
-        },
-    )?;
+    let bind_where = |program: &mut ProgramBuilder,
+                      tables: &mut TableReferences,
+                      select: &mut Vec<_>,
+                      other: &mut Vec<_>| {
+        // As in SQLite, WHERE cannot name a RETURNING alias.
+        let where_terms_from_on = where_clause.len();
+        parse_where(
+            body.where_clause,
+            tables,
+            &where_scope,
+            &mut where_clause,
+            resolver,
+            program,
+            connection,
+        )?;
+        append_vtab_predicates_to_where_clause(
+            &mut vtab_predicates,
+            tables,
+            &where_scope,
+            &mut where_clause,
+            resolver,
+            program,
+            connection,
+        )?;
+        plan_bound_update_subqueries(
+            program,
+            if is_update_from { select } else { other },
+            tables,
+            where_clause[where_terms_from_on..]
+                .iter_mut()
+                .map(|term| &mut term.expr),
+            query.subqueries.take(),
+            resolver,
+        )
+    };
+    let (mut set_clauses, set_aggregates, result_columns);
+    if resolver.catalog.dialect.bind_update_where_first() {
+        bind_where(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+        result_columns =
+            bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
+        (set_clauses, set_aggregates) = bind_set(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+    } else {
+        (set_clauses, set_aggregates) = bind_set(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+        result_columns =
+            bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
+        bind_where(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+    }
 
     let columns = table.columns();
     let columns_modified_by_triggers = match table.btree() {

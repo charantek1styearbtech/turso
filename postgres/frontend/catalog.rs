@@ -613,6 +613,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn bind_update_where_first(&self) -> bool {
+        true
+    }
+
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         false
     }

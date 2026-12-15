@@ -384,6 +384,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn bind_update_where_first(&self) -> bool {
+        false
+    }
+
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         true
     }

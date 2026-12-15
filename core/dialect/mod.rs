@@ -726,6 +726,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether to bind OFFSET before LIMIT. The first use can fix a parameter type.
     fn bind_offset_first(&self) -> bool;
 
+    /// PostgreSQL's transformUpdateStmt binds WHERE, RETURNING, then SET.
+    /// SQLite binds SET, RETURNING, then WHERE. The order determines which
+    /// use of a parameter fixes its type and which error is reported first.
+    fn bind_update_where_first(&self) -> bool;
+
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.
     ///
