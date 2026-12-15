@@ -1030,7 +1030,7 @@ fn translate_other_statement(
             }
             schema::translate_create_domain(
                 &domain_name,
-                &base_type,
+                &base_type.name,
                 not_null,
                 &constraints,
                 default,

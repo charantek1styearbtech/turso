@@ -1983,6 +1983,7 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_RP);
         self.last_expr_height += 1;
         Ok(Box::new(Expr::Cast {
+            binding: None,
             expr,
             type_name: typ,
         }))
@@ -5366,7 +5367,11 @@ impl<'a> Parser<'a> {
         Ok(Stmt::CreateDomain {
             if_not_exists,
             domain_name,
-            base_type,
+            base_type: Type {
+                name: base_type,
+                size: None,
+                array_dimensions: 0,
+            },
             default,
             not_null,
             constraints,
@@ -6444,6 +6449,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
+                                    binding: None,
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                     type_name: Some(Type {
                                         name: "INTEGER".to_owned(),
@@ -6473,6 +6479,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
+                                    binding: None,
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                     type_name: Some(Type {
                                         name: "VARCHAR".to_owned(),
@@ -6504,6 +6511,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
+                                    binding: None,
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                     type_name: Some(Type {
                                         name: "DECIMAL".to_owned(),
