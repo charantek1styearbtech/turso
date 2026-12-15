@@ -6091,7 +6091,7 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
                         .iter()
                         .map(|fk| ConstraintSource::ForeignKey(fk)),
                 )
-                .chain(table.check_constraints.iter().map(ConstraintSource::Check))
+                .chain(table.own_check_constraints().map(ConstraintSource::Check))
                 .map(move |source| (namespace, table, source))
         })
         .zip(CONSTRAINT_OID_START..)

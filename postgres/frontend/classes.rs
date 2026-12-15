@@ -306,7 +306,7 @@ impl ClassCatalog {
                                 .get_indices(class.relnamespace, &class.relname)
                                 .next()
                                 .is_some(),
-                        table.check_constraints.len(),
+                        table.own_check_constraints().count(),
                     )
                 }
                 RelationKind::View => {
