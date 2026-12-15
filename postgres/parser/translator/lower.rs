@@ -303,12 +303,55 @@ impl PostgreSQLTranslator {
                     }
                 }
             }
+            Expr::FunctionCall { .. } => self.lower_call(expr)?,
+            Expr::FunctionCallStar { schema_expr, .. } => {
+                schema_expr.syntax = None;
+            }
             Expr::DoublyQualified(schema, _, _) => {
                 *schema = exact_name(schema_qualifier(schema.as_str())?)
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub(super) fn lower_call(&self, call: &mut Expr) -> Result<()> {
+        use ast::CallSyntax::*;
+        let Expr::FunctionCall {
+            name,
+            args,
+            schema_expr,
+            ..
+        } = call
+        else {
+            unreachable!()
+        };
+        let Some(syntax) = schema_expr.syntax.take() else {
+            return Ok(());
+        };
+        match *syntax {
+            Function { .. } => {
+                lower_arguments(name.as_str(), args);
+                return Ok(());
+            }
+            Json(_)
+            | Operator(_)
+            | ScalarArray(..)
+            | ArrayQuery
+            | Comparison(..)
+            | Subscripts { .. }
+            | Row
+            | SqlValue(..)
+            | JsonValue(_)
+            | GroupingSet(_)
+            | Grouping
+            | NamedArgument(_)
+            | Sort(_)
+            | ExpandRow
+            | SymmetricBetween { .. } => {
+                return Err(ParseError::not_supported(name.as_str()));
+            }
+        }
     }
 }
 
@@ -387,5 +430,43 @@ fn literal_cast(literal: ast::Literal, name: &str) -> Expr {
             size: None,
             array_dimensions: 0,
         }),
+    }
+}
+
+fn lower_arguments(func_name: &str, args: &mut [Box<Expr>]) {
+    if crate::takes_sequence_name(func_name, args.len()) {
+        if let Some(name) = args.first_mut() {
+            if let ast::Expr::Cast {
+                binding: _,
+                expr,
+                type_name: Some(type_name),
+            } = name.as_ref()
+            {
+                if type_name.name.eq_ignore_ascii_case("regclass")
+                    && matches!(**expr, ast::Expr::Literal(ast::Literal::String(_)))
+                {
+                    *name = expr.clone();
+                }
+            }
+        }
+    }
+    // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
+    if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
+        if let Some(document) = args.first_mut() {
+            if matches!(
+                **document,
+                ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+            ) {
+                *document = Box::new(ast::Expr::Cast {
+                    binding: None,
+                    expr: document.clone(),
+                    type_name: Some(ast::Type {
+                        name: "jsonb".to_string(),
+                        size: None,
+                        array_dimensions: 0,
+                    }),
+                });
+            }
+        }
     }
 }
