@@ -259,14 +259,8 @@ fn foreign_key_follows_the_parent_column_when_it_is_renamed(db: TempDatabase) {
     );
 }
 
-// E-121: name of a foreign key after its table is renamed
-// tursopg: names the foreign key "members_user_id_fkey", after the new name
-// of the table.
-// PostgreSQL: the foreign key keeps its name, "profiles_user_id_fkey".
 #[turso_macros::test]
-fn gap_e_121_tursopg_returns_wrong_result_foreign_key_keeps_its_name_when_the_child_table_is_renamed(
-    db: TempDatabase,
-) {
+fn foreign_key_keeps_its_name_when_the_child_table_is_renamed(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     // `profiles` was renamed to `members`.
     let conn = connect_to_users_and_profiles(&db);
@@ -278,12 +272,12 @@ fn gap_e_121_tursopg_returns_wrong_result_foreign_key_keeps_its_name_when_the_ch
         .execute("INSERT INTO members VALUES (11, 99)")
         .unwrap_err();
 
-    // THEN: the insert fails. The error names the foreign key after the new
-    // name of the table.
+    // THEN: the insert fails. The error names the foreign key as CREATE
+    // TABLE named it, after the old name of the table.
     assert_eq!(error.sqlstate, "23503");
     assert_eq!(
         error.constraint_name.as_deref(),
-        Some("members_user_id_fkey")
+        Some("profiles_user_id_fkey")
     );
 }
 
