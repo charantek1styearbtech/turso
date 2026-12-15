@@ -108,9 +108,23 @@ pub struct NameUse {
     pub constraint_of_table: bool,
 }
 
+impl TranslateResult {
+    fn into_statement(self) -> Result<ast::Stmt, ParseError> {
+        let ast::Cmd::Stmt(stmt) = self.cmd else {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "expected a PostgreSQL statement".to_string(),
+            ));
+        };
+        Ok(stmt)
+    }
+}
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
+    /// A statement can have a type even if the engine cannot run it.
+    execution_error: std::cell::RefCell<Option<ParseError>>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_name` of the translation.
@@ -331,26 +345,37 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// Prepare a PostgreSQL parse result into Turso's format.
-    /// For statements that may generate prerequisites (e.g., serial columns),
-    /// use `prepare_with_prereqs` instead.
-    pub fn prepare(&self, parse_result: &ParseResult) -> Result<ast::Stmt, ParseError> {
-        let translated = self.prepare_with_prereqs(parse_result)?;
-        let ast::Cmd::Stmt(stmt) = translated.cmd else {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "expected a PostgreSQL statement".to_string(),
-            ));
-        };
-        Ok(stmt)
+    fn require_execution(&self, result: Result<(), ParseError>) {
+        if let Err(error) = result {
+            self.execution_error.borrow_mut().get_or_insert(error);
+        }
     }
 
-    /// Prepare a PostgreSQL parse result, returning both the main command
-    /// and any prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
+    /// Translate a PostgreSQL statement. The source tree can contain
+    /// operations that have a type but no implementation in the engine.
+    pub fn translate(&self, parsed: &ParseResult) -> Result<ast::Stmt, ParseError> {
+        self.translate_command(parsed)?.into_statement()
+    }
+
+    /// Prepare a single executable statement, such as a stored definition.
+    pub fn prepare(&self, parsed: &ParseResult) -> Result<ast::Stmt, ParseError> {
+        self.prepare_with_prereqs(parsed)?.into_statement()
+    }
+
+    /// Prepare a command and the statements required by serial columns.
     pub fn prepare_with_prereqs(
         &self,
-        parse_result: &ParseResult,
+        parsed: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
+        let command = self.translate_command(parsed)?;
+        if let Some(error) = self.execution_error.take() {
+            return Err(error);
+        }
+        Ok(command)
+    }
+
+    fn translate_command(&self, parse_result: &ParseResult) -> Result<TranslateResult, ParseError> {
+        self.execution_error.take();
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
@@ -2476,11 +2501,11 @@ impl PostgreSQLTranslator {
                 )),
             })
             .collect::<Result<_, _>>()?;
-        reject_duplicate_columns(
+        self.require_execution(reject_duplicate_columns(
             columns.iter().map(|c| c.as_str()),
             "INSERT",
             SQLSTATE_DUPLICATE_COLUMN,
-        )?;
+        ));
         let overriding_system_value = match pg_query::protobuf::OverridingKind::try_from(
             insert.r#override,
         ) {
@@ -2711,12 +2736,12 @@ impl PostgreSQLTranslator {
             }
         }
 
-        reject_duplicate_columns(
+        self.require_execution(reject_duplicate_columns(
             sets.iter()
                 .flat_map(|s| s.col_names.iter().map(|n| n.as_str())),
             "UPDATE",
             SQLSTATE_SYNTAX_ERROR,
-        )?;
+        ));
 
         // Translate WHERE clause
         let where_clause = if let Some(where_node) = &update.where_clause {
@@ -2741,7 +2766,7 @@ impl PostgreSQLTranslator {
                 .as_ref()
                 .is_some_and(|clause| clause.exprs.iter().any(is_bare_star))
         {
-            return Err(ParseError::not_supported("RETURNING * on UPDATE ... FROM").with_hint("Use RETURNING t.*. Columns of the tables in FROM cannot be returned; read them with a separate SELECT."));
+            self.require_execution(Err(ParseError::not_supported("RETURNING * on UPDATE ... FROM").with_hint("Use RETURNING t.*. Columns of the tables in FROM cannot be returned; read them with a separate SELECT.")));
         }
         let returning = self.translate_returning(
             update.returning_clause.as_ref(),
@@ -2852,10 +2877,10 @@ impl PostgreSQLTranslator {
 
         let target_list = &select.target_list;
         if target_list.is_empty() {
-            return Err(ParseError::sqlstate(
+            self.require_execution(Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
-            ));
+            )));
         }
 
         let result_columns = self.translate_target_list(target_list)?;
@@ -3076,10 +3101,10 @@ impl PostgreSQLTranslator {
 
         let target_list = &select.target_list;
         if target_list.is_empty() {
-            return Err(ParseError::sqlstate(
+            self.require_execution(Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
-            ));
+            )));
         }
 
         let result_columns = self.translate_target_list(target_list)?;
@@ -3224,18 +3249,21 @@ impl PostgreSQLTranslator {
             if has_order_by
                 && Self::has_collate(select.target_list.iter().chain(&select.sort_clause))
             {
-                return Err(ParseError::not_supported(
+                self.require_execution(Err(ParseError::not_supported(
                     "COLLATE in a SELECT DISTINCT with ORDER BY",
-                ));
+                )));
             }
             return Ok(Some(ast::SelectDistinctness::Distinct));
         }
         if Self::has_collate(distinct_clause.iter().chain(&select.sort_clause)) {
-            return Err(ParseError::not_supported(
+            self.require_execution(Err(ParseError::not_supported(
                 "COLLATE in a SELECT DISTINCT ON expression or in its ORDER BY",
-            ));
+            )));
         }
-        Self::reject_constant_that_is_not_a_position(distinct_clause, "DISTINCT ON")?;
+        self.require_execution(Self::reject_constant_that_is_not_a_position(
+            distinct_clause,
+            "DISTINCT ON",
+        ));
         let exprs = distinct_clause
             .iter()
             .map(|node| self.translate_expr(node).map(Box::new))
@@ -6647,7 +6675,9 @@ impl PostgreSQLTranslator {
             Some(pg_query::protobuf::node::Node::SortBy(sort_by)) => sort_by.node.as_deref(),
             _ => None,
         });
-        Self::reject_constant_that_is_not_a_position(sort_exprs, "ORDER BY")?;
+        self.require_execution(Self::reject_constant_that_is_not_a_position(
+            sort_exprs, "ORDER BY",
+        ));
         self.translate_order_by(sort_clause)
     }
 
