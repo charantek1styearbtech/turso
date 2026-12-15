@@ -32,6 +32,17 @@ pub trait DialectTyping {
         table: &crate::schema::Table,
     ) -> Result<()>;
 
+    /// Type a column default before binding calls for execution. When
+    /// restoring a definition from stored SQL there is no connection.
+    fn bind_column_default(
+        &self,
+        expr: &mut ast::Expr,
+        column: &crate::schema::Column,
+        connection: Option<&std::sync::Arc<crate::Connection>>,
+        schema: &crate::schema::Schema,
+        syms: &crate::SymbolTable,
+    ) -> Result<()>;
+
     /// What the engine knows of `function` (its pg_proc row in PostgreSQL).
     /// The engine calls it only with functions of typed calls that this
     /// dialect wrote.

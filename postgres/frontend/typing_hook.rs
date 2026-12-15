@@ -56,6 +56,37 @@ pub(crate) fn check_constraint(
     .map_err(analysis_error)
 }
 
+/// Resolve written calls before core inlines them. The schema stores SQL,
+/// so recover its annotations on load using the stored qualified names.
+pub(crate) fn bind_column_default(
+    expr: &mut ast::Expr,
+    column: &turso_core::schema::Column,
+    conn: Option<&Arc<Connection>>,
+    schema: &Schema,
+    syms: &SymbolTable,
+) -> Result<()> {
+    let catalog = match conn {
+        Some(conn) => SessionCatalog::new(conn)?,
+        None => SessionCatalog::from_schema(
+            CatalogSource::Stored(schema),
+            Builtins.search_path().to_vec(),
+        )?,
+    };
+    // The table and its serial sequences do not have catalog rows yet.
+    // Resolve the assignment here and leave input to the bound default.
+    let target = catalog.column("DEFAULT", column)?;
+    let bindings = Bindings::default();
+    let observe = |e: &ast::Expr, node: &TypedExpr, source| bindings.record(e, node, source);
+    let params = RefCell::default();
+    let bound = BoundStatement::default();
+    let mut typer = Typer::new(&catalog, Inputs::default(), &params, &bound);
+    typer.observe = Some(&observe);
+    typer
+        .assigned(expr, &target, true)
+        .map_err(analysis_error)?;
+    bindings.lower(expr, schema, syms, &params.into_inner())
+}
+
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
