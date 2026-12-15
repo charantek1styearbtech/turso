@@ -9,7 +9,7 @@
 //! caller.
 
 use crate::alloc::{DynBox, TryClone};
-use crate::sync::Arc;
+use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::BitSet;
 use crate::translate::{build_program, ProgramBuilder};
@@ -22,6 +22,14 @@ use crate::{Connection, Result};
 pub(super) struct BuiltSubprogram {
     program: Arc<PreparedProgram>,
     needs: SubprogramNeeds,
+}
+
+impl BuiltSubprogram {
+    /// The program, for the slot that a recursive call reads (see
+    /// [emit_recursive_subprogram_call]).
+    pub(super) fn program(&self) -> &Arc<PreparedProgram> {
+        &self.program
+    }
 }
 
 /// What a subprogram needs from the statement that runs it.
@@ -73,6 +81,27 @@ pub(super) fn emit_subprogram_call(
         ignore_jump_target,
     });
     Ok(())
+}
+
+/// Emits the call of a subprogram whose build is not finished: a foreign-key
+/// action that fires itself again. `slot` gets the program when its build is
+/// finished. The parameters are as for [emit_subprogram_call].
+///
+/// The call adds no needs to `program`. The callee calls `program`, directly
+/// or through other subprograms. When the build of the callee is finished,
+/// its own call adds the needs of the callee to its caller, and from there
+/// they go to the statement.
+pub(super) fn emit_recursive_subprogram_call(
+    program: &mut ProgramBuilder,
+    slot: Arc<OnceLock<Weak<PreparedProgram>>>,
+    param_registers: Vec<usize>,
+    ignore_jump_target: BranchOffset,
+) {
+    program.emit_insn(Insn::Program {
+        param_registers: param_registers.into(),
+        program: Subprogram::Pending(slot),
+        ignore_jump_target,
+    });
 }
 
 /// Builds the program of `builder`, a subprogram, with its needs.
