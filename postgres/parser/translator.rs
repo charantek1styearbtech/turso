@@ -225,6 +225,19 @@ impl PostgreSQLTranslator {
         }
     }
 
+    fn column_type(pg_type: &str, mapping: &PgTypeMapping) -> ast::Type {
+        let base = pg_type.trim_end_matches("[]");
+        ast::Type {
+            name: if is_serial_type(pg_type) {
+                mapping.type_name.clone()
+            } else {
+                base.to_owned()
+            },
+            array_dimensions: mapping.array_dimensions,
+            size: type_size_of_modifiers(&mapping.type_params),
+        }
+    }
+
     fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
         let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
             ParseError::sqlstate(
@@ -1121,26 +1134,7 @@ impl PostgreSQLTranslator {
             )));
         }
 
-        // Build the type with size parameters (e.g. varchar(4), numeric(10,2))
-        let col_type = if mapping.type_name.is_empty() {
-            None
-        } else {
-            let size = match mapping.type_params.as_slice() {
-                [p, s] => Some(ast::TypeSize::TypeSize(
-                    Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
-                    Box::new(ast::Expr::Literal(ast::Literal::Numeric(s.to_string()))),
-                )),
-                [n] => Some(ast::TypeSize::MaxSize(Box::new(ast::Expr::Literal(
-                    ast::Literal::Numeric(n.to_string()),
-                )))),
-                _ => None,
-            };
-            Some(ast::Type {
-                name: mapping.type_name.clone(),
-                size,
-                array_dimensions: mapping.array_dimensions,
-            })
-        };
+        let col_type = Some(Self::column_type(&pg_type, &mapping));
 
         // Build constraints list
         let mut constraints = Vec::new();
@@ -1960,21 +1954,7 @@ impl PostgreSQLTranslator {
         }
         let typmods = extract_integer_typmods(col_def)?;
         let mapping = self.map_column_type(&pg_type, &typmods)?;
-        let size = match mapping.type_params.as_slice() {
-            [p, s] => Some(ast::TypeSize::TypeSize(
-                Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
-                Box::new(ast::Expr::Literal(ast::Literal::Numeric(s.to_string()))),
-            )),
-            [n] => Some(ast::TypeSize::MaxSize(Box::new(ast::Expr::Literal(
-                ast::Literal::Numeric(n.to_string()),
-            )))),
-            _ => None,
-        };
-        let col_type = Some(ast::Type {
-            name: mapping.type_name,
-            size,
-            array_dimensions: mapping.array_dimensions,
-        });
+        let col_type = Some(Self::column_type(&pg_type, &mapping));
 
         let mut constraints = Vec::new();
         for constraint_node in &col_def.constraints {
@@ -2471,7 +2451,6 @@ impl PostgreSQLTranslator {
             Ok(pg_query::protobuf::OverridingKind::OverridingSystemValue) => true,
             _ => false,
         };
-        let has_explicit_columns = !columns.is_empty();
 
         // Translate ON CONFLICT clause (upsert)
         let upsert = self.translate_on_conflict(&insert.on_conflict_clause)?;
@@ -2506,7 +2485,7 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let (body, columns) = if !select_stmt.values_lists.is_empty() {
+        let body = if !select_stmt.values_lists.is_empty() {
             if !select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
                 || select_stmt.limit_offset.is_some()
@@ -2519,48 +2498,22 @@ impl PostgreSQLTranslator {
                     "Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n.",
                 ));
             }
-            // VALUES clause — compute which columns are DEFAULT in ALL rows.
-            let (rows, default_mask) =
-                self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
-            // Strip columns that use DEFAULT in every row
-            let filtered_columns: Vec<ast::Name> = columns
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !default_mask.get(*i).copied().unwrap_or(false))
-                .map(|(_, col)| col)
-                .collect();
-            // If ALL named columns are DEFAULT, use DEFAULT VALUES.
-            // But only when the INSERT had explicit column names — an empty
-            // column list means "all columns" (positional VALUES), not defaults.
-            if filtered_columns.is_empty() && has_explicit_columns {
-                if select_stmt.values_lists.len() > 1 {
-                    return Err(ParseError::not_supported(
-                        "INSERT of several rows whose values are all DEFAULT",
-                    )
-                    .with_hint("Run one INSERT ... DEFAULT VALUES per row."));
-                }
-                if upsert.is_some() {
-                    return Err(ParseError::not_supported(
-                        "ON CONFLICT on an INSERT whose values are all DEFAULT",
-                    ));
-                }
-                (ast::InsertBody::DefaultValues, filtered_columns)
-            } else {
-                let select = ast::Select {
+            ast::InsertBody::Select(
+                ast::Select {
                     with: self.translate_with_clause(&select_stmt.with_clause)?,
                     body: ast::SelectBody {
-                        select: ast::OneSelect::Values(rows),
+                        select: ast::OneSelect::Values(
+                            self.translate_values(&select_stmt.values_lists)?,
+                        ),
                         compounds: vec![],
                     },
                     order_by: vec![],
                     limit: None,
-                };
-                (ast::InsertBody::Select(select, upsert), filtered_columns)
-            }
+                },
+                upsert,
+            )
         } else {
-            // INSERT ... SELECT
-            let select = self.translate_select(select_stmt)?;
-            (ast::InsertBody::Select(select, upsert), columns)
+            ast::InsertBody::Select(self.translate_select(select_stmt)?, upsert)
         };
 
         let returning =
@@ -2578,79 +2531,31 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Translate VALUES lists, returning both the translated rows and a bitmask of
-    /// which column positions contain DEFAULT in every row. When `strip_defaults` is set
-    /// these positions are left out of the rows, and should be stripped from the INSERT
-    /// column list too — omitting the column achieves the same effect.
-    // The Box<Expr> is required by ast::OneSelect::Values(Vec<Vec<Box<Expr>>>)
-    #[allow(clippy::vec_box, clippy::type_complexity)]
+    #[allow(clippy::vec_box)]
     fn translate_values(
         &self,
         values_lists: &[pg_query::protobuf::Node],
-        strip_defaults: bool,
-    ) -> Result<(Vec<Vec<Box<ast::Expr>>>, Vec<bool>), ParseError> {
-        use pg_query::protobuf::node::Node;
-
-        let mut expected_len: Option<usize> = None;
-        // First pass: compute the default mask across ALL rows.
-        // A column is "all defaults" only if every row has DEFAULT for that position.
-        let mut default_mask: Vec<bool> = Vec::new();
-        for (row_idx, row_node) in values_lists.iter().enumerate() {
-            if let Some(Node::List(list)) = &row_node.node {
-                if let Some(expected_len) = expected_len {
-                    if list.items.len() != expected_len {
-                        return Err(ParseError::syntax_error(
-                            "VALUES lists must all be the same length",
-                        ));
-                    }
-                } else {
-                    expected_len = Some(list.items.len());
-                }
-
-                if row_idx == 0 {
-                    default_mask = list
-                        .items
-                        .iter()
-                        .map(|item| matches!(&item.node, Some(Node::SetToDefault(_))))
-                        .collect();
-                } else {
-                    for (i, item) in list.items.iter().enumerate() {
-                        if let Some(mask) = default_mask.get_mut(i) {
-                            if !matches!(&item.node, Some(Node::SetToDefault(_))) {
-                                *mask = false;
-                            }
-                        }
-                    }
-                }
+    ) -> Result<Vec<Vec<Box<ast::Expr>>>, ParseError> {
+        let mut rows = Vec::with_capacity(values_lists.len());
+        let mut width = None;
+        for row in values_lists {
+            let Some(pg_query::NodeEnum::List(list)) = &row.node else {
+                return Err(ParseError::internal_error("Expected list in VALUES clause"));
+            };
+            // PostgreSQL checks the width after expanding row stars.
+            if *width.get_or_insert(list.items.len()) != list.items.len() {
+                self.require_execution(Err(ParseError::syntax_error(
+                    "VALUES lists must all be the same length",
+                )));
             }
+            rows.push(
+                list.items
+                    .iter()
+                    .map(|value| self.translate_expr(value).map(Box::new))
+                    .collect::<Result<_, _>>()?,
+            );
         }
-
-        if !strip_defaults {
-            default_mask.clear();
-        }
-
-        // Second pass: translate values, filtering out all-default columns.
-        // Columns with DEFAULT in only some rows emit NULL (via translate_expr).
-        let mut rows = Vec::new();
-        for row_node in values_lists.iter() {
-            match &row_node.node {
-                Some(Node::List(list)) => {
-                    let row: Vec<Box<ast::Expr>> = list
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !default_mask.get(*i).copied().unwrap_or(false))
-                        .map(|(_, item)| Ok(Box::new(self.translate_expr(item)?)))
-                        .collect::<Result<Vec<_>, ParseError>>()?;
-                    rows.push(row);
-                }
-                _ => {
-                    return Err(ParseError::internal_error("Expected list in VALUES clause"));
-                }
-            }
-        }
-
-        Ok((rows, default_mask))
+        Ok(rows)
     }
 
     fn translate_update(
@@ -2804,9 +2709,7 @@ impl PostgreSQLTranslator {
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
         if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(
-                    self.translate_values(&select.values_lists, false)?.0,
-                ),
+                select: ast::OneSelect::Values(self.translate_values(&select.values_lists)?),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -3040,7 +2943,7 @@ impl PostgreSQLTranslator {
         if is_values(select) {
             refuse_untyped_values_column(select)?;
             return Ok(ast::OneSelect::Values(
-                self.translate_values(&select.values_lists, false)?.0,
+                self.translate_values(&select.values_lists)?,
             ));
         }
 
@@ -6896,12 +6799,12 @@ impl PostgreSQLTranslator {
             } else {
                 error
             };
-            return Err(error);
+            self.require_execution(Err(error));
         }
         if !type_name_node.array_bounds.is_empty() {
-            return Err(ParseError::not_supported(
+            self.require_execution(Err(ParseError::not_supported(
                 "CREATE DOMAIN over an array type",
-            ));
+            )));
         }
         if domain
             .coll_clause
@@ -6912,9 +6815,10 @@ impl PostgreSQLTranslator {
                 "a non-binary COLLATE in CREATE DOMAIN",
             ));
         }
-        let base_type = match map_pg_type(&pg_type, &[]) {
-            Some(mapping) => mapping.type_name,
-            None => pg_type, // custom type or domain — pass through
+        let base_type = ast::Type {
+            name: pg_type.trim_end_matches("[]").to_string(),
+            size: type_size_of_modifiers(&type_name_integer_typmods(type_name_node)?),
+            array_dimensions: type_name_node.array_bounds.len() as u32,
         };
 
         // Process constraints
@@ -6975,11 +6879,7 @@ impl PostgreSQLTranslator {
         Ok(ast::Stmt::CreateDomain {
             if_not_exists: false,
             domain_name,
-            base_type: ast::Type {
-                name: base_type,
-                size: None,
-                array_dimensions: 0,
-            },
+            base_type,
             default,
             not_null,
             constraints,

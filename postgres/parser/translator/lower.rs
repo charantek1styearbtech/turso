@@ -19,6 +19,45 @@ impl PostgreSQLTranslator {
                 body: ast::CreateTableBody::AsSelect(select),
                 ..
             } => self.lower_select(select)?,
+            Stmt::CreateTable {
+                body:
+                    ast::CreateTableBody::ColumnsAndConstraints {
+                        columns,
+                        constraints,
+                        ..
+                    },
+                ..
+            } => {
+                for column in columns {
+                    self.lower_column(column)?;
+                }
+                for constraint in constraints {
+                    self.lower_constraint(constraint)?;
+                }
+            }
+            Stmt::AlterTable(alter) => match &mut alter.body {
+                ast::AlterTableBody::AddColumn(column) => self.lower_column(column)?,
+                ast::AlterTableBody::AddConstraint(constraint) => {
+                    self.lower_constraint(constraint)?
+                }
+                _ => {}
+            },
+            Stmt::CreateDomain {
+                base_type,
+                default,
+                constraints,
+                ..
+            } => {
+                lower_declared_type(base_type);
+                self.lower_optional(default)?;
+                for constraint in constraints {
+                    self.lower_expr(&mut constraint.check)?;
+                }
+            }
+            Stmt::CreatePolicy(policy) => {
+                self.lower_optional(&mut policy.using_expr)?;
+                self.lower_optional(&mut policy.check_expr)?;
+            }
             Stmt::Update(update) => {
                 self.lower_with(&mut update.with)?;
                 if let Some(from) = &mut update.from {
@@ -39,12 +78,14 @@ impl PostgreSQLTranslator {
                 self.lower_columns(returning)?;
             }
             Stmt::Insert {
+                columns,
                 with,
                 body,
                 returning,
                 ..
             } => {
                 self.lower_with(with)?;
+                omit_default_columns(columns, body)?;
                 if let ast::InsertBody::Select(select, upsert) = body {
                     self.lower_select(select)?;
                     let mut next = upsert.as_deref_mut();
@@ -63,6 +104,28 @@ impl PostgreSQLTranslator {
                 self.lower_columns(returning)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn lower_column(&self, column: &mut ast::ColumnDefinition) -> Result<()> {
+        if let Some(ty) = &mut column.col_type {
+            lower_declared_type(ty);
+        }
+        for named in &mut column.constraints {
+            match &mut named.constraint {
+                ast::ColumnConstraint::Check { expr, .. }
+                | ast::ColumnConstraint::Default(expr)
+                | ast::ColumnConstraint::Generated { expr, .. } => self.lower_expr(expr)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_constraint(&self, constraint: &mut ast::NamedTableConstraint) -> Result<()> {
+        if let ast::TableConstraint::Check { expr, .. } = &mut constraint.constraint {
+            self.lower_expr(expr)?;
         }
         Ok(())
     }
@@ -225,4 +288,57 @@ pub(super) fn lower_relation(name: &mut ast::QualifiedName) -> Result<()> {
         name.namespace = Some(exact_name("main"));
     }
     Ok(())
+}
+
+// A positional VALUES row needs all its entries for column binding. With
+// an explicit column list the engine uses the schema default for omissions.
+fn omit_default_columns(columns: &mut Vec<ast::Name>, body: &mut ast::InsertBody) -> Result<()> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let ast::InsertBody::Select(select, upsert) = body else {
+        return Ok(());
+    };
+    let ast::OneSelect::Values(rows) = &mut select.body.select else {
+        return Ok(());
+    };
+    if !select.body.compounds.is_empty() {
+        return Ok(());
+    }
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let omit: Vec<bool> = (0..first.len())
+        .map(|i| {
+            rows.iter()
+                .all(|row| matches!(row.get(i).map(Box::as_ref), Some(Expr::Default)))
+        })
+        .collect();
+    let mut mask = omit.iter();
+    columns.retain(|_| mask.next() != Some(&true));
+    for row in &mut *rows {
+        let mut mask = omit.iter();
+        row.retain(|_| mask.next() != Some(&true));
+    }
+    if columns.is_empty() {
+        if rows.len() > 1 {
+            return Err(ParseError::not_supported(
+                "INSERT of several rows whose values are all DEFAULT",
+            )
+            .with_hint("Run one INSERT ... DEFAULT VALUES per row."));
+        }
+        if upsert.is_some() {
+            return Err(ParseError::not_supported(
+                "ON CONFLICT on an INSERT whose values are all DEFAULT",
+            ));
+        }
+        *body = ast::InsertBody::DefaultValues;
+    }
+    Ok(())
+}
+
+fn lower_declared_type(ty: &mut ast::Type) {
+    if let Some(mapping) = super::map_pg_type(&ty.name, &[]) {
+        ty.name = mapping.type_name;
+    }
 }
