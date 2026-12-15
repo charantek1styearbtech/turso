@@ -354,10 +354,10 @@ impl PostgreSQLTranslator {
                 let lhs = *args.pop().expect("left operand");
                 Self::lower_comparison(&names, quantifier, lhs, select)?
             }
+            SqlValue(op, precision) => lower_sql_value(op, precision)?,
             Json(_)
             | Subscripts { .. }
             | Row
-            | SqlValue(..)
             | JsonValue(_)
             | GroupingSet(_)
             | Grouping
@@ -710,4 +710,47 @@ fn lower_arguments(func_name: &str, args: &mut [Box<Expr>]) {
             }
         }
     }
+}
+
+// CURRENT_TIMESTAMP and the local time keywords use the start of the
+// transaction. The frontend session time zone is UTC.
+fn lower_sql_value(op: ast::SqlValue, precision: i32) -> Result<Expr> {
+    use super::function_call;
+    use crate::role_keyword::RoleKeyword;
+    use ast::SqlValue::*;
+    if precision >= 0 {
+        let error=ParseError::not_supported("a fractional-second precision on CURRENT_TIME/CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP");
+        return Err(if op == CurrentTimestamp && precision == 0 {
+            error.with_hint(
+                "Use date_trunc('second', CURRENT_TIMESTAMP + interval '500 milliseconds').",
+            )
+        } else {
+            error
+        });
+    }
+    let now_as = |name: &str| Expr::Cast {
+        binding: None,
+        expr: Box::new(function_call("now", vec![])),
+        type_name: Some(ast::Type {
+            name: name.into(),
+            size: None,
+            array_dimensions: 0,
+        }),
+    };
+    Ok(match op {
+        CurrentDate => now_as("date"),
+        CurrentTime => {
+            super::check_type_is_supported("timetz", 0)?;
+            Expr::Literal(ast::Literal::CurrentTime)
+        }
+        LocalTime => now_as("time"),
+        CurrentTimestamp => function_call("now", vec![]),
+        LocalTimestamp => now_as("timestamp"),
+        CurrentRole => RoleKeyword::CurrentRole.literal(),
+        CurrentUser => RoleKeyword::CurrentUser.literal(),
+        User => RoleKeyword::User.literal(),
+        SessionUser => RoleKeyword::SessionUser.literal(),
+        CurrentSchema => function_call("current_schema", vec![]),
+        CurrentCatalog => function_call("current_database", vec![]),
+    })
 }

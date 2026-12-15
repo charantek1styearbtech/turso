@@ -38,6 +38,24 @@ impl PostgreSQLTranslator {
     }
 }
 
+pub(super) fn sql_value(op: pg::SqlValueFunctionOp) -> ast::SqlValue {
+    use pg::SqlValueFunctionOp::*;
+    match op {
+        SvfopCurrentDate => ast::SqlValue::CurrentDate,
+        SvfopCurrentTime | SvfopCurrentTimeN => ast::SqlValue::CurrentTime,
+        SvfopCurrentTimestamp | SvfopCurrentTimestampN => ast::SqlValue::CurrentTimestamp,
+        SvfopLocaltime | SvfopLocaltimeN => ast::SqlValue::LocalTime,
+        SvfopLocaltimestamp | SvfopLocaltimestampN => ast::SqlValue::LocalTimestamp,
+        SvfopCurrentRole => ast::SqlValue::CurrentRole,
+        SvfopCurrentUser => ast::SqlValue::CurrentUser,
+        SvfopUser => ast::SqlValue::User,
+        SvfopSessionUser => ast::SqlValue::SessionUser,
+        SvfopCurrentCatalog => ast::SqlValue::CurrentCatalog,
+        SvfopCurrentSchema => ast::SqlValue::CurrentSchema,
+        SqlvalueFunctionOpUndefined => unreachable!("invalid SQL value"),
+    }
+}
+
 pub(super) fn written_type(t: &pg::TypeName) -> Result<ast::Type, ParseError> {
     super::check_xml_type(t)?;
     let modifiers = type_name_integer_typmods(t)?;
@@ -102,6 +120,7 @@ fn preparation_checks_cannot_change_the_next_translation() {
     let translator = PostgreSQLTranslator::new();
     for sql in [
         "SELECT 1 > ALL (SELECT 2)",
+        "SELECT current_timestamp(2)",
         "SELECT 1 AS n FROM pg_class AS c(x)",
         "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
         "SELECT ARRAY[1,2] OPERATOR(app.||) ARRAY[3]",
