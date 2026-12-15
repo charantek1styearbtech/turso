@@ -268,6 +268,41 @@ impl PostgreSQLTranslator {
             Expr::Subquery(select) | Expr::Exists(select) | Expr::InSelect { rhs: select, .. } => {
                 self.lower_select(select)?
             }
+            Expr::Literal(ast::Literal::True | ast::Literal::False) => {
+                let one = matches!(expr, Expr::Literal(ast::Literal::True));
+                *expr = literal_cast(
+                    ast::Literal::Numeric(if one { "1" } else { "0" }.to_owned()),
+                    "boolean",
+                );
+            }
+            Expr::Literal(ast::Literal::Numeric(text)) if text.parse::<i64>().is_err() => {
+                *expr = literal_cast(ast::Literal::String(format!("'{text}'")), "numeric");
+            }
+            Expr::Collate(_, name) => {
+                let label = name.as_str().rsplit('\0').next().unwrap();
+                *name = if label.eq_ignore_ascii_case("default") {
+                    exact_name("default")
+                } else {
+                    ast::Name::from_string("BINARY")
+                };
+            }
+            Expr::Cast {
+                type_name: Some(ty),
+                ..
+            } => {
+                let base = ty.name.rsplit('\0').next().unwrap();
+                ty.name = super::cast_target_type(base, ty.array_dimensions)?.name;
+                if ty.name == "numeric" {
+                    if let Some(ast::TypeSize::MaxSize(precision)) =
+                        ty.size.take_if(|s| matches!(s, ast::TypeSize::MaxSize(_)))
+                    {
+                        ty.size = Some(ast::TypeSize::TypeSize(
+                            precision,
+                            Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
+                        ));
+                    }
+                }
+            }
             Expr::DoublyQualified(schema, _, _) => {
                 *schema = exact_name(schema_qualifier(schema.as_str())?)
             }
@@ -340,5 +375,17 @@ fn omit_default_columns(columns: &mut Vec<ast::Name>, body: &mut ast::InsertBody
 fn lower_declared_type(ty: &mut ast::Type) {
     if let Some(mapping) = super::map_pg_type(&ty.name, &[]) {
         ty.name = mapping.type_name;
+    }
+}
+
+fn literal_cast(literal: ast::Literal, name: &str) -> Expr {
+    Expr::Cast {
+        binding: None,
+        expr: Box::new(Expr::Literal(literal)),
+        type_name: Some(ast::Type {
+            name: name.to_owned(),
+            size: None,
+            array_dimensions: 0,
+        }),
     }
 }
