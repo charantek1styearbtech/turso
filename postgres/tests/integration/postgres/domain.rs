@@ -194,3 +194,37 @@ fn test_pg_drop_domain_nonexistent(db: TempDatabase) {
     // IF EXISTS should not error
     conn.execute("DROP DOMAIN IF EXISTS nonexistent").unwrap();
 }
+
+#[turso_macros::test]
+fn add_column_keeps_one_copy_of_each_domain_check(db: TempDatabase) {
+    // GIVEN: a table with a column of a domain that has a CHECK, and a CHECK
+    // of its own.
+    let conn = db.connect_postgres();
+    conn.execute("CREATE DOMAIN pos_int AS integer CHECK (VALUE > 0)")
+        .unwrap();
+    conn.execute("CREATE TABLE t (a pos_int, b integer CHECK (b > 0))")
+        .unwrap();
+
+    // WHEN: a second column of the domain is added.
+    conn.execute("ALTER TABLE t ADD COLUMN c pos_int").unwrap();
+
+    // THEN: the table has its own CHECK and one CHECK of the domain for
+    // each of the two columns.
+    let schema = conn.inner().current_schema();
+    let public = conn.inner().qualifier("public").unwrap().target.id;
+    let table = schema.get_btree_table(public, "t").unwrap();
+    let checked_columns: Vec<Option<&str>> = table
+        .check_constraints
+        .iter()
+        .map(|check| check.column.as_deref())
+        .collect();
+    assert_eq!(checked_columns, [Some("b"), Some("a"), Some("c")]);
+    for refused in [
+        "INSERT INTO t VALUES (0, 1, 1)",
+        "INSERT INTO t VALUES (1, 0, 1)",
+        "INSERT INTO t VALUES (1, 1, 0)",
+    ] {
+        assert!(conn.execute(refused).is_err(), "{refused}");
+    }
+    conn.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
+}
