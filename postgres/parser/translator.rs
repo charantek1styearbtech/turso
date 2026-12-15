@@ -31,6 +31,7 @@ use pg_query::{NodeRef, ParseResult};
 use turso_ast as ast;
 use turso_ast::GroupBy;
 
+mod lower;
 mod type_names;
 pub use type_names::TypeResolution;
 use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
@@ -274,75 +275,27 @@ impl PostgreSQLTranslator {
         &self,
         range_var: &pg_query::protobuf::RangeVar,
     ) -> Result<ast::QualifiedName, ParseError> {
+        let mut name = Self::relation_name(range_var)?;
+        lower::lower_relation(&mut name)?;
+        Ok(name)
+    }
+
+    fn relation_name(
+        range_var: &pg_query::protobuf::RangeVar,
+    ) -> Result<ast::QualifiedName, ParseError> {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_information_schema_view = range_var.schemaname == "information_schema"
-            && is_information_schema_view(&range_var.relname);
-        let mapped_name = if is_information_schema_view {
-            format!("pg_information_schema_{}", range_var.relname)
-        } else {
-            self.map_table_name(&range_var.relname)
-        };
-        let name = exact_name(mapped_name);
-        let alias = range_var
-            .alias
-            .as_ref()
-            .filter(|a| !a.aliasname.is_empty())
-            .map(|a| exact_name(&a.aliasname));
-        let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
-        } else {
-            Some(schema_qualifier(&range_var.schemaname)?)
-        };
-        let mut qn = match schema {
-            Some(schema) => ast::QualifiedName::fullname(exact_name(schema), name),
-            None => ast::QualifiedName::single(name),
-        };
-        qn.alias = alias;
-        Ok(qn)
-    }
-
-    /// Maps PostgreSQL system table names to their Turso equivalents.
-    /// pg_class, pg_namespace, and pg_attribute have virtual table implementations
-    /// and are passed through as-is. Other information_schema names are mapped
-    /// to SQLite equivalents.
-    fn map_table_name(&self, table_name: &str) -> String {
-        match table_name {
-            // These have virtual table implementations in pg_catalog.rs - pass through
-            "pg_class"
-            | "pg_namespace"
-            | "pg_attribute"
-            | "pg_roles"
-            | "pg_auth_members"
-            | "pg_am"
-            | "pg_database"
-            | "pg_proc"
-            | "pg_policy"
-            | "pg_trigger"
-            | "pg_index"
-            | "pg_constraint"
-            | "pg_statistic_ext"
-            | "pg_inherits"
-            | "pg_rewrite"
-            | "pg_foreign_table"
-            | "pg_partitioned_table"
-            | "pg_type"
-            | "pg_collation"
-            | "pg_attrdef"
-            | "pg_description"
-            | "pg_seclabels"
-            | "pg_publication"
-            | "pg_publication_namespace"
-            | "pg_publication_rel"
-            | "pg_get_tabledef"
-            | "pg_settings"
-            | "pg_extension"
-            | "pg_tables"
-            | "pg_indexes" => table_name.to_string(),
-            // Default: keep original name
-            _ => table_name.to_string(),
-        }
+        Ok(ast::QualifiedName {
+            namespace: (!range_var.schemaname.is_empty())
+                .then(|| exact_name(&range_var.schemaname)),
+            name: exact_name(&range_var.relname),
+            alias: range_var
+                .alias
+                .as_ref()
+                .filter(|a| !a.aliasname.is_empty())
+                .map(|a| exact_name(&a.aliasname)),
+        })
     }
 
     fn require_execution(&self, result: Result<(), ParseError>) {
@@ -367,10 +320,11 @@ impl PostgreSQLTranslator {
         &self,
         parsed: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
-        let command = self.translate_command(parsed)?;
+        let mut command = self.translate_command(parsed)?;
         if let Some(error) = self.execution_error.take() {
             return Err(error);
         }
+        self.lower_command(&mut command.cmd)?;
         Ok(command)
     }
 
@@ -2087,7 +2041,7 @@ impl PostgreSQLTranslator {
             .relation
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE INDEX missing table name"))?;
-        let tbl_name = exact_name(self.map_table_name(&relation.relname));
+        let tbl_name = exact_name(&relation.relname);
 
         if !idx.access_method.is_empty() && !idx.access_method.eq_ignore_ascii_case("btree") {
             let error =
@@ -3376,16 +3330,21 @@ impl PostgreSQLTranslator {
         &self,
         range_var: &pg_query::protobuf::RangeVar,
     ) -> Result<ast::SelectTable, ParseError> {
-        reject_column_aliases(&range_var.alias, "a table")?;
-        let mut qualified_name = self.qualified_name_from_range_var(range_var)?;
+        self.require_execution(reject_column_aliases(&range_var.alias, "a table"));
+        let mut qualified_name = Self::relation_name(range_var)?;
         // The FROM item carries the alias; a name that carried it too would
         // print it twice in stored SQL.
         qualified_name.alias = None;
         let alias = match &range_var.alias {
-            Some(a) => Some(a.aliasname.clone()),
-            None if qualified_name.name.as_str() != range_var.relname => {
-                Some(range_var.relname.clone())
+            Some(a) if !a.colnames.is_empty() => {
+                let columns = alias_column_names(a)?.into_iter().map(exact_name).collect();
+                let alias = ast::As::TableColumns {
+                    name: Box::new(exact_name(&a.aliasname)),
+                    columns,
+                };
+                return Ok(ast::SelectTable::Table(qualified_name, Some(alias), None));
             }
+            Some(a) => Some(a.aliasname.clone()),
             None => None,
         }
         .map(|name| ast::As::Elided(exact_name(name)));
@@ -4342,7 +4301,7 @@ impl PostgreSQLTranslator {
                                 // schema.table.column. The table name is not mapped:
                                 // FROM aliases a renamed table with its original name.
                                 Ok(ast::Expr::DoublyQualified(
-                                    exact_name(schema_qualifier(&parts[0])?),
+                                    exact_name(&parts[0]),
                                     exact_name(parts[1].clone()),
                                     exact_name(parts[2].clone()),
                                 ))
