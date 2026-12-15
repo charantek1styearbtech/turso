@@ -50,3 +50,77 @@ pub(super) fn written_type(t: &pg::TypeName) -> Result<ast::Type, ParseError> {
         array_dimensions: t.array_bounds.len() as u32,
     })
 }
+
+#[test]
+fn translation_keeps_names_and_operands_before_rewrites() {
+    let sql = "SELECT app.f(1.5, false, ARRAY[]::varchar(4)[]) OPERATOR(pg_catalog.||) 'x'";
+    let tree = PostgreSQLTranslator::new()
+        .translate(&crate::parse(sql).unwrap())
+        .unwrap();
+    let ast::Stmt::Select(q) = tree else { panic!() };
+    let ast::OneSelect::Select { columns, .. } = q.body.select else {
+        panic!()
+    };
+    let ast::ResultColumn::Expr(expr, _) = &columns[0] else {
+        panic!()
+    };
+    let ast::Expr::FunctionCall {
+        schema_expr, args, ..
+    } = expr.as_ref()
+    else {
+        panic!()
+    };
+    assert!(matches!(schema_expr.syntax.as_deref(),
+            Some(Syntax::Operator(parts)) if parts == &["pg_catalog", "||"]));
+    let ast::Expr::FunctionCall {
+        schema_expr, args, ..
+    } = args[0].as_ref()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(schema_expr.syntax.as_deref(),Some(Syntax::Function{name,..}) if name==&["app","f"])
+    );
+    assert!(matches!(&*args[0],ast::Expr::Literal(ast::Literal::Numeric(n)) if n=="1.5"));
+    assert!(matches!(&*args[1], ast::Expr::Literal(ast::Literal::False)));
+    let ast::Expr::Cast {
+        type_name: Some(t),
+        expr,
+        ..
+    } = &*args[2]
+    else {
+        panic!()
+    };
+    assert!(t.is_array() && t.size.is_some());
+    assert!(
+        matches!(&**expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str()=="array" && args.is_empty())
+    );
+}
+
+#[test]
+fn preparation_checks_cannot_change_the_next_translation() {
+    let translator = PostgreSQLTranslator::new();
+    for sql in [
+        "SELECT 1 > ALL (SELECT 2)",
+        "SELECT 1 AS n FROM pg_class AS c(x)",
+        "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
+        "SELECT ARRAY[1,2] OPERATOR(app.||) ARRAY[3]",
+    ] {
+        let raw = crate::parse(sql).unwrap();
+        let source = translator.translate(&raw).unwrap();
+        assert!(
+            matches!(
+                translator.prepare(&raw),
+                Err(ParseError::Sqlstate {
+                    sqlstate: "0A000",
+                    ..
+                })
+            ),
+            "{sql}"
+        );
+        assert_eq!(source, translator.translate(&raw).unwrap(), "{sql}");
+        translator
+            .prepare(&crate::parse("SELECT 1").unwrap())
+            .unwrap();
+    }
+}

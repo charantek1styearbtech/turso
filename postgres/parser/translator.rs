@@ -4877,22 +4877,50 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::AExprKind;
 
         match &a_expr.kind() {
-            AExprKind::AexprOp => {
-                // Regular binary operators
-                self.translate_binary_expr(a_expr)
+            AExprKind::AexprOp | AExprKind::AexprOpAny | AExprKind::AexprOpAll => {
+                let names = extract_key_columns(&a_expr.name)?;
+                let syntax = match a_expr.kind() {
+                    AExprKind::AexprOp => ast::CallSyntax::Operator(names),
+                    AExprKind::AexprOpAny => {
+                        ast::CallSyntax::ScalarArray(names, ast::Quantifier::Any)
+                    }
+                    AExprKind::AexprOpAll => {
+                        ast::CallSyntax::ScalarArray(names, ast::Quantifier::All)
+                    }
+                    _ => unreachable!(),
+                };
+                let args = a_expr
+                    .lexpr
+                    .iter()
+                    .chain(&a_expr.rexpr)
+                    .map(|n| self.translate_expr(n))
+                    .collect::<Result<_, _>>()?;
+                let mut call = self.syntax_expr(syntax, args);
+                // Generated expressions have additional restrictions
+                // on operators. Check them while that context is in scope.
+                if self.translating_table_definition.get()
+                    || self.generation_expression_table.borrow().is_some()
+                {
+                    self.lower_call(&mut call)?;
+                }
+                Ok(call)
             }
             AExprKind::AexprIn => {
                 // IN operator
                 self.translate_in_expr(a_expr)
             }
             AExprKind::AexprLike | AExprKind::AexprIlike => self.translate_like_expr(a_expr),
-            AExprKind::AexprOpAny => self.translate_any_all_expr(a_expr, false),
-            AExprKind::AexprOpAll => self.translate_any_all_expr(a_expr, true),
             AExprKind::AexprBetween => self.translate_between_expr(a_expr, false),
             AExprKind::AexprNotBetween => self.translate_between_expr(a_expr, true),
             AExprKind::AexprBetweenSym | AExprKind::AexprNotBetweenSym => {
-                Err(ParseError::not_supported("BETWEEN SYMMETRIC")
-                    .with_hint("Write (x BETWEEN a AND b OR x BETWEEN b AND a)."))
+                self.require_execution(Err(ParseError::not_supported("BETWEEN SYMMETRIC")
+                    .with_hint("Write (x BETWEEN a AND b OR x BETWEEN b AND a).")));
+                Ok(self.syntax_expr(
+                    ast::CallSyntax::SymmetricBetween {
+                        not: a_expr.kind() == AExprKind::AexprNotBetweenSym,
+                    },
+                    self.between_operands(a_expr)?.into(),
+                ))
             }
             AExprKind::AexprDistinct => {
                 // IS DISTINCT FROM → lhs IS NOT rhs
@@ -5760,40 +5788,31 @@ impl PostgreSQLTranslator {
             SubLinkType::ExprSublink | SubLinkType::MultiexprSublink => {
                 Ok(ast::Expr::Subquery(select))
             }
-            SubLinkType::ArraySublink => Ok(Self::translate_array_subquery(*select)),
-            SubLinkType::AnySublink => {
-                let op = extract_key_columns(&sub_link.oper_name)?;
-                let is_equality =
-                    op.is_empty() || unqualified_name(&op, is_pg_catalog).is_some_and(|o| o == "=");
-                if !is_equality {
-                    return Err(ParseError::not_supported(format!(
-                        "{} ANY/SOME (subquery)",
-                        op.last().map(String::as_str).unwrap_or_default()
-                    ))
-                    .with_hint("Write EXISTS (SELECT 1 FROM ... WHERE x op column). It returns false where ANY returns NULL, so the result differs under NOT and in a select list."));
-                }
-                // ANY/IN subquery: testexpr IN (SELECT ...)
-                let test_node = sub_link.testexpr.as_ref().ok_or_else(|| {
-                    ParseError::internal_error("ANY SubLink missing testexpr".to_string())
-                })?;
-                let lhs = self.translate_operand(test_node)?;
-                Ok(ast::Expr::InSelect {
-                    lhs: Box::new(lhs),
-                    not: false,
-                    rhs: select,
-                })
-            }
-            SubLinkType::AllSublink => {
-                let op = extract_key_columns(&sub_link.oper_name)?;
-                Err(ParseError::not_supported(format!(
-                    "{} ALL (subquery)",
-                    op.last().map(String::as_str).unwrap_or_default()
-                ))
-                .with_hint("Write NOT EXISTS (SELECT 1 FROM ... WHERE (x op column) IS NOT TRUE). It returns false where ALL returns NULL, so the result differs under NOT and in a select list."))
-            }
-            SubLinkType::RowcompareSublink => Err(ParseError::not_supported(
-                "a row comparison with a subquery",
+            SubLinkType::ArraySublink => Ok(self.syntax_expr(
+                ast::CallSyntax::ArrayQuery,
+                vec![ast::Expr::Subquery(select)],
             )),
+            SubLinkType::AnySublink | SubLinkType::AllSublink | SubLinkType::RowcompareSublink => {
+                let mut op = extract_key_columns(&sub_link.oper_name)?;
+                if op.is_empty() {
+                    op.push("=".into());
+                }
+                let quantifier = match sub_link.sub_link_type() {
+                    SubLinkType::AnySublink => Some(ast::Quantifier::Any),
+                    SubLinkType::AllSublink => Some(ast::Quantifier::All),
+                    _ => None,
+                };
+                let lhs = self.translate_expr(
+                    sub_link
+                        .testexpr
+                        .as_deref()
+                        .expect("comparison has a left operand"),
+                )?;
+                Ok(self.syntax_expr(
+                    ast::CallSyntax::Comparison(op, quantifier),
+                    vec![lhs, ast::Expr::Subquery(select)],
+                ))
+            }
             other => Err(ParseError::internal_error(format!(
                 "unexpected SubLink type {other:?}"
             ))),
@@ -6524,8 +6543,11 @@ impl PostgreSQLTranslator {
     /// grouping is lost when the expression is written back as SQL, for example
     /// `(1+2)*3` in a DEFAULT stored in the table SQL would become `1 + 2 * 3`.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
-        let expr = self.translate_expr(node)?;
-        Ok(match expr {
+        Ok(Self::operand(self.translate_expr(node)?))
+    }
+
+    fn operand(expr: ast::Expr) -> ast::Expr {
+        match expr {
             ast::Expr::Binary(..)
             | ast::Expr::Unary(..)
             | ast::Expr::Between { .. }
@@ -6535,8 +6557,17 @@ impl PostgreSQLTranslator {
             | ast::Expr::InList { .. }
             | ast::Expr::InSelect { .. }
             | ast::Expr::InTable { .. } => ast::Expr::Parenthesized(vec![Box::new(expr)]),
+            ast::Expr::FunctionCall {
+                ref schema_expr, ..
+            } if matches!(
+                schema_expr.syntax.as_deref(),
+                Some(ast::CallSyntax::Operator(_) | ast::CallSyntax::ScalarArray(..))
+            ) =>
+            {
+                ast::Expr::Parenthesized(vec![Box::new(expr)])
+            }
             _ => expr,
-        })
+        }
     }
 
     fn translate_create_sequence(

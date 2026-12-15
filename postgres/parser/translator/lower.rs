@@ -1,8 +1,8 @@
 //! Map PostgreSQL names and expressions to the forms that the engine executes.
 use super::{
-    ast, exact_name, extract_key_columns, is_catalog_table_name, is_information_schema_view,
-    is_pg_catalog, operator_call, schema_qualifier, unqualified_name, ParseError,
-    PostgreSQLTranslator, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    ast, exact_name, is_catalog_table_name, is_information_schema_view, is_pg_catalog,
+    operator_call, schema_qualifier, unqualified_name, ParseError, PostgreSQLTranslator,
+    SQLSTATE_FEATURE_NOT_SUPPORTED,
 };
 use ast::{Expr, SelectTable, Stmt};
 
@@ -330,16 +330,31 @@ impl PostgreSQLTranslator {
         let Some(syntax) = schema_expr.syntax.take() else {
             return Ok(());
         };
-        match *syntax {
+        *call = match *syntax {
             Function { .. } => {
                 lower_arguments(name.as_str(), args);
                 return Ok(());
             }
+            Operator(names) => {
+                let right = *args.pop().expect("operator has an operand");
+                let left = args.pop();
+                assert!(args.is_empty());
+                self.lower_binary(&names, left, right)?
+            }
+            ScalarArray(names, quantifier) => {
+                let right = *args.pop().expect("array operand");
+                let left = *args.pop().expect("left operand");
+                self.lower_array_operator(&names, quantifier == ast::Quantifier::All, left, right)?
+            }
+            ArrayQuery => {
+                Self::translate_array_subquery(*query_operand(*args.pop().expect("query operand")))
+            }
+            Comparison(names, quantifier) => {
+                let select = query_operand(*args.pop().expect("query operand"));
+                let lhs = *args.pop().expect("left operand");
+                Self::lower_comparison(&names, quantifier, lhs, select)?
+            }
             Json(_)
-            | Operator(_)
-            | ScalarArray(..)
-            | ArrayQuery
-            | Comparison(..)
             | Subscripts { .. }
             | Row
             | SqlValue(..)
@@ -352,20 +367,39 @@ impl PostgreSQLTranslator {
             | SymmetricBetween { .. } => {
                 return Err(ParseError::not_supported(name.as_str()));
             }
+        };
+        Ok(())
+    }
+
+    fn lower_comparison(
+        names: &[String],
+        quantifier: Option<ast::Quantifier>,
+        lhs: Expr,
+        rhs: Box<ast::Select>,
+    ) -> Result<Expr> {
+        let op = names.last().expect("comparison operator");
+        match quantifier {
+            Some(ast::Quantifier::Any) if unqualified_name(names,is_pg_catalog).is_some_and(|n|n=="=") => Ok(Expr::InSelect{lhs:Box::new(Self::operand(lhs)),not:false,rhs}),
+            Some(ast::Quantifier::Any) => Err(ParseError::not_supported(format!("{op} ANY/SOME (subquery)"))
+                    .with_hint("Write EXISTS (SELECT 1 FROM ... WHERE x op column). It returns false where ANY returns NULL, so the result differs under NOT and in a select list.")),
+            Some(ast::Quantifier::All) => Err(ParseError::not_supported(format!("{op} ALL (subquery)"))
+                .with_hint("Write NOT EXISTS (SELECT 1 FROM ... WHERE (x op column) IS NOT TRUE). It returns false where ALL returns NULL, so the result differs under NOT and in a select list.")),
+            None=>Err(ParseError::not_supported("a row comparison with a subquery")),
         }
     }
 
-    pub(super) fn translate_binary_expr(
+    fn lower_binary(
         &self,
-        a_expr: &pg_query::protobuf::AExpr,
+        names: &[String],
+        left: Option<Box<ast::Expr>>,
+        right: ast::Expr,
     ) -> Result<ast::Expr> {
-        let names = extract_key_columns(&a_expr.name)?;
         if names.is_empty() {
             return Err(ParseError::internal_error(
                 "Missing operator name".to_string(),
             ));
         }
-        let op_name = match unqualified_name(&names, is_pg_catalog) {
+        let op_name = match unqualified_name(names, is_pg_catalog) {
             Some(name) => name.clone(),
             None => {
                 return Err(ParseError::not_supported(
@@ -375,44 +409,20 @@ impl PostgreSQLTranslator {
         };
         let op_name = op_name.as_str();
 
-        // Handle unary operators (no left expression)
-        if a_expr.lexpr.is_none() {
-            let rhs = a_expr
-                .rexpr
-                .as_ref()
-                .ok_or_else(|| ParseError::internal_error("Missing right expression"))?;
-            let operand = self.translate_operand(rhs)?;
+        let right = Box::new(Self::operand(right));
+        let Some(left) = left else {
             return match op_name {
-                "+" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::Positive,
-                    Box::new(operand),
-                )),
-                "-" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::Negative,
-                    Box::new(operand),
-                )),
-                "~" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::BitwiseNot,
-                    Box::new(operand),
-                )),
+                "+" => Ok(ast::Expr::Unary(ast::UnaryOperator::Positive, right)),
+                "-" => Ok(ast::Expr::Unary(ast::UnaryOperator::Negative, right)),
+                "~" => Ok(ast::Expr::Unary(ast::UnaryOperator::BitwiseNot, right)),
                 _ => Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported unary operator: {op_name}"),
                 )),
             };
-        }
-
-        // Translate left and right expressions
-        let left = Box::new(self.translate_operand(a_expr.lexpr.as_ref().unwrap())?);
-
-        let right = if let Some(rexpr) = &a_expr.rexpr {
-            Box::new(self.translate_operand(rexpr)?)
-        } else {
-            return Err(ParseError::internal_error(
-                "Missing right expression".to_string(),
-            ));
         };
 
+        let left = Box::new(Self::operand(*left));
         match op_name {
             "~*" | "!~*" => {
                 // Adding the case flag here would let text concatenation
@@ -527,25 +537,20 @@ impl PostgreSQLTranslator {
         Ok(ast::Expr::Binary(left, binary_op, right))
     }
 
-    /// Translate `<lhs> <op> ANY(<array>)` / `<lhs> <op> ALL(<array>)`.
-    /// Only the membership forms are supported: `= ANY` (IN) and `<> ALL`
-    /// (NOT IN); other operators error as not supported. A literal ARRAY[...]
-    /// operand lowers to IN/NOT IN. Any other operand (bound parameter, column,
-    /// expression) lowers to array_contains(array, elem). `= ANY(<subquery>)`
-    /// parses as a SubLink and lowers to InSelect, so it never reaches here.
-    pub(super) fn translate_any_all_expr(
+    fn lower_array_operator(
         &self,
-        a_expr: &pg_query::protobuf::AExpr,
+        names: &[String],
         is_all: bool,
+        lhs: ast::Expr,
+        array: ast::Expr,
     ) -> Result<ast::Expr> {
         let kw = if is_all { "ALL" } else { "ANY" };
-        let names = extract_key_columns(&a_expr.name)?;
         if names.is_empty() {
             return Err(ParseError::internal_error(format!(
                 "{kw}: missing operator name"
             )));
         }
-        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
+        let Some(op_name) = unqualified_name(names, is_pg_catalog) else {
             return Err(ParseError::not_supported(
                 "an operator qualified with a schema other than pg_catalog",
             ));
@@ -569,17 +574,7 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let lhs_node = a_expr
-            .lexpr
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing lhs")))?;
-        let rhs_node = a_expr
-            .rexpr
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
-        let lhs = self.translate_operand(lhs_node)?;
-
-        let array = self.translate_expr(rhs_node)?;
+        let lhs = Self::operand(lhs);
         // A stored expression does not go through statement lowering.
         // Else keep the operator until the typer has selected its row.
         if not && self.translating_table_definition.get() {
@@ -592,6 +587,13 @@ impl PostgreSQLTranslator {
             vec![array, lhs],
         ))
     }
+}
+
+fn query_operand(operand: Expr) -> Box<ast::Select> {
+    let Expr::Subquery(select) = operand else {
+        unreachable!()
+    };
+    select
 }
 
 pub(super) fn lower_relation(name: &mut ast::QualifiedName) -> Result<()> {

@@ -836,4 +836,5 @@ SELECT (SELECT percentile_cont(stddev(x)) WITHIN GROUP (ORDER BY interval '1 hou
 SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM ty
 SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8) FROM ty
 SELECT k FROM (SELECT '{}'::jsonb AS k) l JOIN (SELECT ''::bytea AS k) r USING(k)
+SELECT ty.a SIMILAR TO rpad(a, a) FROM ty AS t
 SELECT col_description(min(i::oid), i) FROM ty
