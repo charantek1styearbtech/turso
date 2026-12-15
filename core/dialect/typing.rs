@@ -137,6 +137,9 @@ pub trait StatementTyping {
         table: &crate::schema::Table,
         columns: &[&crate::schema::Column],
     ) -> Result<()>;
+    /// DEFAULT already has a binding in the schema. Only its position is
+    /// needed to type the row of an INSERT.
+    fn insert_default(&self, position: usize) -> Result<()>;
     fn update_column(
         &self,
         table: &crate::schema::Table,

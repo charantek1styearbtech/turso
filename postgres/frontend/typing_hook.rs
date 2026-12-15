@@ -698,6 +698,29 @@ impl StatementTyping for Statement<'_> {
         }
         Ok(())
     }
+    fn insert_default(&self, position: usize) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            bound,
+            insert,
+            returning,
+            queries,
+            ..
+        } = &mut *state;
+        let col = insert
+            .get(position)
+            .ok_or_else(|| crate::sqlstate_error("42601", "too many INSERT values", None))?;
+        let value = self
+            .typer(bound)
+            .assigned(&ast::Expr::Default, col, false)
+            .map_err(analysis_error)?;
+        match queries.last_mut() {
+            Some(q) => q.arm.query.targets.push(value),
+            None => returning.query.clauses.push(value),
+        }
+        Ok(())
+    }
+
     fn update_column(
         &self,
         table: &turso_core::schema::Table,

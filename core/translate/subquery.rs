@@ -844,11 +844,13 @@ pub fn plan_bound_update_subqueries<'e>(
 /// Binds the names and the subqueries of the rows of a VALUES clause. The
 /// subqueries go to `bound`, and are planned with the query.
 #[allow(clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
 pub fn bind_subqueries_from_values(
     program: &mut ProgramBuilder,
     bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
+    is_insert_source: bool,
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -864,7 +866,15 @@ pub fn bind_subqueries_from_values(
         ..*scope
     };
     for row in values {
-        for expr in row {
+        for (i, expr) in row.iter_mut().enumerate() {
+            // Only a VALUES list directly supplying an INSERT allows DEFAULT.
+            // Use the bound value when converting the row to the target columns.
+            if is_insert_source && matches!(**expr, ast::Expr::Default) {
+                if let Some(typing) = resolver.statement {
+                    typing.insert_default(i)?;
+                }
+                continue;
+            }
             bind_names_and_subqueries(
                 expr,
                 Some(table_references),
