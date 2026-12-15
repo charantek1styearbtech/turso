@@ -318,7 +318,9 @@ expect {
     2
 }
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 # TODO let generated columns use frontend functions
 @compat-gap "syntax:generated-column"

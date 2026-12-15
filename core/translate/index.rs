@@ -120,11 +120,11 @@ pub fn translate_create_index(
         panic!("translate_create_index must be called with CreateIndex AST node");
     };
 
-    resolver
-        .catalog
-        .dialect
-        .checks()
-        .check_create_index(&columns)?;
+    resolver.catalog.dialect.checks().check_create_index(
+        &columns,
+        where_clause.as_deref(),
+        unique,
+    )?;
     let mut original_idx_name = idx_name;
     let mut original_tbl_name = tbl_name;
     let namespace = match stored_index_of_namespace(

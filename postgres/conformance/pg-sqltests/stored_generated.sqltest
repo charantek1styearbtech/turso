@@ -903,6 +903,7 @@ expect {
     2.50|f
 }
 
+@compat-gap "syntax:create-index"
 test partial-index-predicate-compares-numeric-with-a-string-literal {
     CREATE TABLE np (n numeric(5,2), v int);
     CREATE INDEX np_v ON np (v) WHERE n = '1.50';
@@ -911,4 +912,8 @@ test partial-index-predicate-compares-numeric-with-a-string-literal {
 }
 expect {
     1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }

@@ -75,15 +75,14 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
             }
             Ok(())
         }
-        // The frontend refuses a role keyword in an index, because the
-        // keyword is not immutable. The engine keeps a policy as its
-        // expressions, which the frontend reads with `restore_in_expr`.
-        ast::Stmt::CreateIndex { .. } | ast::Stmt::CreatePolicy { .. } => Ok(()),
+        // The frontend reads policy expressions with `restore_in_expr`.
+        ast::Stmt::CreatePolicy { .. } => Ok(()),
         // The text of a function is PostgreSQL text, which the PostgreSQL
         // parser reads.
         ast::Stmt::CreateFunction { .. } => Ok(()),
         // These definitions have no expression.
-        ast::Stmt::CreateVirtualTable { .. }
+        ast::Stmt::CreateIndex { .. }
+        | ast::Stmt::CreateVirtualTable { .. }
         | ast::Stmt::CreateType { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::CreateSequence { .. }

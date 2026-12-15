@@ -274,7 +274,9 @@ expect {
     2
 }
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 # A generation expression can use only core functions, so tursopg refuses
 # -> and ->> there with 0A000. The column reads a text column, because a

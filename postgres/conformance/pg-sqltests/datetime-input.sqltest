@@ -833,6 +833,7 @@ expect @tursopg error {
     expression indexes are not supported
 }
 
+@compat-gap "syntax:create-index"
 test datetime-compare-ts-tz-partial-index-is-an-error {
     CREATE TABLE ip (ts timestamp);
     CREATE INDEX ip_i ON ip (ts) WHERE ts > '2026-01-01+00'::timestamptz;
@@ -840,6 +841,10 @@ test datetime-compare-ts-tz-partial-index-is-an-error {
 @sqlstate 42P17
 expect error {
     functions in index predicate must be marked IMMUTABLE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 # PostgreSQL binds the names of all the expressions of an index before it
@@ -897,6 +902,7 @@ expect @tursopg error {
     expression indexes are not supported
 }
 
+@compat-gap "syntax:create-index"
 test datetime-compare-ts-tz-partial-index-row-value-is-an-error {
     CREATE TABLE ir (ts timestamp, tz timestamptz);
     CREATE INDEX ir_i ON ir (ts) WHERE (ts, 1) = (tz, 1);
@@ -904,6 +910,10 @@ test datetime-compare-ts-tz-partial-index-row-value-is-an-error {
 @sqlstate 42P17
 expect error {
     functions in index predicate must be marked IMMUTABLE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 test datetime-compare-ts-tz-check-constraint-is-allowed {

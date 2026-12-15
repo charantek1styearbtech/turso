@@ -1468,27 +1468,22 @@ fn test_postgres_create_index_multi_column(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn test_postgres_create_index_partial(db: TempDatabase) {
+fn test_rejected_partial_index_leaves_all_rows_indexable(db: TempDatabase) {
     let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, status TEXT, val INTEGER)")
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, status text, val int)")
         .unwrap();
-
-    conn.execute("CREATE INDEX idx_active ON t (val) WHERE status = 'active'")
+    let error = conn
+        .execute("CREATE INDEX idx_val ON t (val) WHERE status = 'active'")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "0A000");
+    conn.execute("CREATE INDEX idx_val ON t (val)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'active', 100), (2, 'inactive', 100)")
         .unwrap();
-
-    conn.execute("INSERT INTO t (id, status, val) VALUES (1, 'active', 100)")
-        .unwrap();
-    conn.execute("INSERT INTO t (id, status, val) VALUES (2, 'inactive', 200)")
-        .unwrap();
-
-    let mut rows = conn
-        .query("SELECT val FROM t WHERE status = 'active'")
-        .unwrap()
-        .unwrap();
-    let StepResult::Row = rows.step().unwrap() else {
-        panic!("expected row");
-    };
+    for (status, id) in [("active", 1), ("inactive", 2)] {
+        let sql = format!("SELECT id FROM t WHERE val = 100 AND status = '{status}'");
+        let rows = conn.prepare(&sql).unwrap().run_collect_rows().unwrap();
+        assert_eq!(rows, vec![vec![turso_core::Value::from_i64(id)]]);
+    }
 }
 
 #[turso_macros::test(mvcc)]

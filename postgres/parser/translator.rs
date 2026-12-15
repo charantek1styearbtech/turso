@@ -111,7 +111,6 @@ pub struct NameUse {
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
-    translating_index: std::cell::Cell<bool>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_name` of the translation.
@@ -2144,10 +2143,7 @@ impl PostgreSQLTranslator {
         }
 
         let where_clause = if let Some(ref wc) = idx.where_clause {
-            self.translating_index.set(true);
-            let predicate = self.translate_expr(wc);
-            self.translating_index.set(false);
-            Some(Box::new(predicate?))
+            Some(Box::new(self.translate_expr(wc)?))
         } else {
             None
         };
@@ -5024,18 +5020,12 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("SIMILAR TO: missing rhs"))?;
 
-                // A literal pattern becomes a literal regex, which also works in
-                // index expressions, where frontend functions cannot.
                 let regex_rhs = if let Some((pattern, escape)) = similar_to_literal_args(rhs_node) {
                     let regex = similar_to_regex(pattern, escape)?;
                     ast::Expr::Literal(ast::Literal::String(format!(
                         "'{}'",
                         regex.replace('\'', "''")
                     )))
-                } else if self.translating_index.get() {
-                    return Err(ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        "CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE".to_string(),
-                    ));
                 } else {
                     // The frontend's similar_to_escape() converts the pattern at run time.
                     self.translate_operand(rhs_node)?
@@ -5183,14 +5173,7 @@ impl PostgreSQLTranslator {
             _ => None,
         };
         if let Some(func_name) = json_function {
-            // An index expression and a generation expression can use only
-            // core functions.
-            if self.translating_index.get() {
-                return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!("CREATE INDEX does not support the {op_name} operator"),
-                ));
-            }
+            // A generation expression can use only core functions.
             if self.generation_expression_table.borrow().is_some() {
                 return Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -5249,13 +5232,9 @@ impl PostgreSQLTranslator {
             // type of an operand tells which one runs. Only core knows the
             // types, so core chooses. `a <@ b` is `b @> a`.
             //
-            // A generation expression and an index expression can use only
-            // core functions, so they keep the array function. Thus the values
-            // that such a column or index stored before also stay the same.
-            "@>" | "<@"
-                if self.generation_expression_table.borrow().is_none()
-                    && !self.translating_index.get() =>
-            {
+            // A generation expression can use only core functions, so it
+            // keeps the array function.
+            "@>" | "<@" if self.generation_expression_table.borrow().is_none() => {
                 let (lhs, rhs) = if op_name == "@>" {
                     (left, right)
                 } else {
@@ -5263,9 +5242,7 @@ impl PostgreSQLTranslator {
                 };
                 return Ok(ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs));
             }
-            "&&" if self.generation_expression_table.borrow().is_none()
-                && !self.translating_index.get() =>
-            {
+            "&&" if self.generation_expression_table.borrow().is_none() => {
                 return Ok(ast::Expr::Binary(left, ast::Operator::ArrayOverlap, right));
             }
             "@>" | "<@" | "&&" => {
@@ -5490,14 +5467,6 @@ impl PostgreSQLTranslator {
         // operands: SQLite's own LIKE ignores case and has no default escape
         // character.
         let rhs = self.translate_operand(rexpr)?;
-        if self.translating_index.get()
-            && matches!(&rhs, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("like_escape"))
-        {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
-            ));
-        }
         if ignore_case {
             let call = function_call("~~*", vec![lhs, rhs]);
             return Ok(if not {
@@ -5778,9 +5747,7 @@ impl PostgreSQLTranslator {
 
         if func_call.agg_filter.is_none() && func_call.over.is_none() {
             if let Some(description) = description_lookup(&func_name, &args) {
-                let unsupported_use = if self.translating_index.get() {
-                    Some("in an index")
-                } else if self.translating_table_definition.get() {
+                let unsupported_use = if self.translating_table_definition.get() {
                     Some("in a table definition")
                 } else if has_aggregate_outside_subqueries(&func_call.args) {
                     Some("of an aggregate or window function")
@@ -13957,85 +13924,6 @@ mod tests {
             panic!("Expected NOT LIKE expression but got: {where_expr:?}");
         };
         assert!(matches!(**rhs, ast::Expr::Id(_)));
-    }
-
-    fn without_parentheses(expr: &ast::Expr) -> &ast::Expr {
-        match expr {
-            ast::Expr::Parenthesized(inner) if inner.len() == 1 => without_parentheses(&inner[0]),
-            other => other,
-        }
-    }
-
-    fn index_where_clause_of(sql: &str) -> Result<ast::Expr, ParseError> {
-        let translator = PostgreSQLTranslator::new();
-        let parsed = crate::parse(sql).unwrap();
-        let ast::Stmt::CreateIndex { where_clause, .. } = translator.translate(&parsed)? else {
-            panic!("Expected CreateIndex statement");
-        };
-        Ok(*where_clause.expect("Expected a predicate"))
-    }
-
-    #[test]
-    fn test_like_in_an_index_is_the_node_of_a_query() {
-        let in_index = index_where_clause_of(
-            "CREATE INDEX i ON users (id) WHERE name LIKE 'John%' AND name NOT LIKE 'a\\_b'",
-        )
-        .unwrap();
-        let in_query = where_clause_of(
-            "SELECT * FROM users WHERE name LIKE 'John%' AND name NOT LIKE 'a\\_b'",
-        );
-        let (
-            ast::Expr::Binary(left, ast::Operator::And, right),
-            ast::Expr::Binary(q_left, _, q_right),
-        ) = (&in_index, &in_query)
-        else {
-            panic!("Expected AND but got: {in_index:?} and {in_query:?}");
-        };
-        assert!(matches!(
-            without_parentheses(left),
-            ast::Expr::Like {
-                not: false,
-                op: ast::LikeOperator::Like,
-                ..
-            }
-        ));
-        assert!(matches!(
-            without_parentheses(right),
-            ast::Expr::Like {
-                not: true,
-                op: ast::LikeOperator::Like,
-                ..
-            }
-        ));
-        assert_eq!(without_parentheses(left), without_parentheses(q_left));
-        assert_eq!(without_parentheses(right), without_parentheses(q_right));
-    }
-
-    #[test]
-    fn test_like_in_an_index_takes_a_computed_pattern() {
-        let where_expr =
-            index_where_clause_of("CREATE INDEX i ON users (id) WHERE name LIKE 'a' || '%'")
-                .unwrap();
-        assert!(matches!(
-            without_parentheses(&where_expr),
-            ast::Expr::Like {
-                op: ast::LikeOperator::Like,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn test_like_in_an_index_with_escape_is_refused() {
-        let error =
-            index_where_clause_of("CREATE INDEX i ON users (id) WHERE name LIKE 'a#_c' ESCAPE '#'")
-                .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("CREATE INDEX does not support LIKE with ESCAPE"),
-            "{error}"
-        );
     }
 
     #[test]

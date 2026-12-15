@@ -128,7 +128,12 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Check the index definition before binding it on creation or schema load.
-    fn check_create_index(&self, columns: &[ast::SortedColumn]) -> Result<()>;
+    fn check_create_index(
+        &self,
+        columns: &[ast::SortedColumn],
+        predicate: Option<&ast::Expr>,
+        unique: bool,
+    ) -> Result<()>;
 
     /// Fails when an index key cannot have a column of the type `column_type`.
     /// `base_type` is the type of the values of the column: `column_type`

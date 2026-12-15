@@ -313,8 +313,8 @@ SQLSTATE `0A000`:
   tursopg or PostgreSQL has built in, such as `hex(x)`, `abs(a, b)` or
   `left(a, b)`, in any schema. PostgreSQL creates the function, and a call
   chooses between the two functions by the types of the arguments.
-- A call of a function in the `WHERE` clause of a partial index, in a
-  generated column, or in the `CHECK` or `DEFAULT` of a domain.
+- A call of a function in a generated column or in the `CHECK` or `DEFAULT`
+  of a domain.
 - `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT`,
   `VARIADIC` and polymorphic (`anyelement`) parameters, and defaults for
   parameters.
@@ -1024,6 +1024,9 @@ DROP TABLE accounts;
 
 tursopg accepts only column names as index keys. For an expression, try
 indexing a `STORED` generated column and use that column in the query.
+
+tursopg does not support partial indexes. For a non-unique index, index
+the column and keep the predicate in the query.
 
 ### `CREATE VIEW` — not supported
 

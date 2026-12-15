@@ -775,6 +775,7 @@ expect {
 }
 
 # E-51: pg_get_indexdef
+@compat-gap "syntax:create-index"
 test pg-get-indexdef {
     CREATE TABLE t (id int, s text);
     CREATE UNIQUE INDEX t_s_idx ON t (s) WHERE id > 0;
@@ -782,6 +783,10 @@ test pg-get-indexdef {
 }
 expect {
     CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE (id > 0)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 # E-52: pg_get_constraintdef FK

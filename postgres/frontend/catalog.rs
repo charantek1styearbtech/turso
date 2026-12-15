@@ -1149,7 +1149,12 @@ impl DialectChecks for PostgresDialect {
         )
     }
 
-    fn check_create_index(&self, columns: &[ast::SortedColumn]) -> Result<()> {
+    fn check_create_index(
+        &self,
+        columns: &[ast::SortedColumn],
+        predicate: Option<&ast::Expr>,
+        unique: bool,
+    ) -> Result<()> {
         // FIXME(pg-catalog): SQLite stores the SQL. Rebinding it can change the
         // key. PostgreSQL stores the analyzed tree in pg_index.indexprs.
         // We need a stable format for our tree before we can do that.
@@ -1166,6 +1171,25 @@ impl DialectChecks for PostgresDialect {
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "expression indexes are not supported",
                 "Try indexing a STORED generated column and using that column in your query.",
+            ));
+        }
+        // FIXME(pg-catalog): Rebinding a predicate can change which rows
+        // belong in the index. Store its analyzed tree in pg_index.indpred
+        // once we have a stable format.
+        if predicate.is_some() {
+            let message = "partial indexes are not supported";
+            // A filter in the query cannot enforce uniqueness.
+            if unique {
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    message,
+                    None,
+                ));
+            }
+            return Err(crate::error::sqlstate_error_with_hint(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                message,
+                "Create an index on the column and include the predicate in your query.",
             ));
         }
         Ok(())

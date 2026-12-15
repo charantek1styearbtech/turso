@@ -861,7 +861,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    index
+    partial indexes are not supported
 }
 
 @setup auth_functions

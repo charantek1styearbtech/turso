@@ -1687,12 +1687,17 @@ expect {
 }
 
 @setup like_strings
+@compat-gap "syntax:create-index"
 test like-in-partial-index {
     CREATE INDEX t_like_partial ON t (s) WHERE s LIKE 'a\_%';
     SELECT id FROM t WHERE s LIKE 'a\_%' ORDER BY id;
 }
 expect {
     3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 @setup like_strings
@@ -1772,6 +1777,7 @@ expect @tursopg error {
 }
 
 @setup like_strings
+@compat-gap "syntax:create-index"
 test like-with-computed-pattern-in-index {
     CREATE INDEX t_like_computed ON t (id) WHERE s LIKE 'Ab' || '%';
     SELECT id FROM t WHERE s LIKE 'Ab' || '%' ORDER BY id;
@@ -1779,15 +1785,20 @@ test like-with-computed-pattern-in-index {
 expect {
     2
 }
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 @setup like_strings
-@skip-if postgres "Turso does not support LIKE with ESCAPE in an index"
+@compat-gap "syntax:create-index"
 test like-with-escape-clause-in-index-errors {
     CREATE INDEX t_like_escape ON t (id) WHERE s LIKE 'a#_c' ESCAPE '#';
 }
+expect {}
 @sqlstate 0A000
-expect error {
-    CREATE INDEX does not support LIKE with ESCAPE
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 test ilike-pattern-ending-with-escape-errors {
@@ -2014,6 +2025,7 @@ expect {
 }
 
 @setup like_strings
+@compat-gap "syntax:create-index"
 test similar-to-escape-in-partial-index {
     CREATE INDEX t_similar_escape ON t (id) WHERE s SIMILAR TO 'a#_c' ESCAPE '#';
     SELECT id FROM t WHERE s SIMILAR TO 'a#_c' ESCAPE '#' ORDER BY id;
@@ -2021,14 +2033,20 @@ test similar-to-escape-in-partial-index {
 expect {
     3
 }
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 @setup like_strings
-@skip-if postgres "Turso can only index SIMILAR TO with a string-literal pattern, which it turns into a regex"
+@compat-gap "syntax:create-index"
 test similar-to-with-computed-pattern-in-index-errors {
     CREATE INDEX t_similar_computed ON t (id) WHERE s SIMILAR TO 'a' || '%';
 }
-expect error {
-    CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 test with-clause-on-set-operation-and-values {

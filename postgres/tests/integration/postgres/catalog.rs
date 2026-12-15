@@ -523,28 +523,29 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
 }
 
 #[test]
-fn schema_load_refuses_an_expression_index() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (a int)").unwrap();
-    conn.execute("CREATE INDEX i ON t (a)").unwrap();
-    conn.inner()
-        .prepare_engine_schema_statement(
-            "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a + 1)' WHERE name = '__turso_ns2200_i'",
-        )
-        .unwrap()
-        .run_ignore_rows()
-        .unwrap();
-    let error = conn
-        .inner()
-        .force_reparse_schema_without_publish()
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("expression indexes are not supported"),
-        "{error}"
-    );
+fn schema_load_refuses_expression_and_partial_indexes() {
+    for (definition, expected) in [
+        ("(a + 1)", "expression indexes are not supported"),
+        ("(a) WHERE a > 0", "partial indexes are not supported"),
+    ] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        conn.execute("CREATE TABLE t (a int)").unwrap();
+        conn.execute("CREATE INDEX i ON t (a)").unwrap();
+        let sql = format!(
+            "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t {definition}' WHERE name = '__turso_ns2200_i'"
+        );
+        conn.inner()
+            .prepare_engine_schema_statement(&sql)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+        let error = conn
+            .inner()
+            .force_reparse_schema_without_publish()
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 /// Before CREATE INDEX got PostgreSQL's default NULL order, tursopg stored index SQL without one

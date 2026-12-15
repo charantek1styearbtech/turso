@@ -298,6 +298,7 @@ expect {
     1
 }
 
+@compat-gap "syntax:create-index"
 test fk-references-columns-of-partial-unique-index {
     CREATE TABLE parent (id int, code int);
     CREATE UNIQUE INDEX parent_code ON parent (code) WHERE id > 0;
@@ -305,6 +306,10 @@ test fk-references-columns-of-partial-unique-index {
 }
 @sqlstate 42830
 expect error {there is no unique constraint matching given keys for referenced table "parent"}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 test fk-references-column-without-unique-constraint-in-other-schema {
     CREATE SCHEMA auth;
@@ -1119,6 +1124,7 @@ expect {
 }
 
 # A partial unique index cannot be the index of a referenced key.
+@compat-gap "syntax:create-index"
 test fk-conindid-skips-partial-index {
     CREATE TABLE p (id int, u int);
     CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
@@ -1128,6 +1134,10 @@ test fk-conindid-skips-partial-index {
 }
 expect {
     pu
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 # A foreign key that names no columns uses the primary key index, also
@@ -1186,10 +1196,10 @@ expect {
 }
 
 # The dependency of a foreign key on an index in pg_depend is the index in
-# conindid, not a partial index on the same columns.
+# conindid, not a non-unique index on the same columns.
 test fk-pg-depend-index-is-conindid {
     CREATE TABLE p (id int, u int);
-    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE INDEX pp ON p (u);
     CREATE UNIQUE INDEX pu ON p (u);
     CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
     SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
@@ -1440,6 +1450,7 @@ expect error {
     cannot drop index p_code_uq because other objects depend on it
 }
 
+@compat-gap "syntax:create-index"
 test fk-drop-index-fk-depends-on-after-partial-index-is-dropped {
     CREATE TABLE p (a int);
     CREATE UNIQUE INDEX p_a_partial ON p (a) WHERE a > 0;
@@ -1451,6 +1462,10 @@ test fk-drop-index-fk-depends-on-after-partial-index-is-dropped {
 @sqlstate 2BP01
 expect error {
     cannot drop index p_a_uq because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 # A foreign key depends on the index that pg_constraint.conindid names: the

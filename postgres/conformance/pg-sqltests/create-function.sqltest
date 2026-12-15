@@ -1975,7 +1975,7 @@ expect @tursopg error {
     expression indexes are not supported
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-in-the-where-clause-of-a-partial-index {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
     CREATE TABLE t (a int);
@@ -1987,7 +1987,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function ten is not supported in an index
+    partial indexes are not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -6005,7 +6005,7 @@ expect @tursopg error {
     expression indexes are not supported
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-with-a-stable-body-in-the-where-clause-of-a-partial-index-errors {
     CREATE FUNCTION nowish(x int) RETURNS timestamptz LANGUAGE sql AS 'SELECT now()';
     CREATE TABLE t (a int);
@@ -6017,7 +6017,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function nowish is not supported in an index
+    partial indexes are not supported
 }
 
 @compat-gap "syntax:create-function"

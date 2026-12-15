@@ -584,6 +584,7 @@ expect error {
 }
 
 @setup test_assign
+@compat-gap "syntax:create-index"
 test upsert-partial-unique-index-refuses-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE UNIQUE INDEX t_c_pos ON t (c) WHERE c > 0;
@@ -594,10 +595,15 @@ test upsert-partial-unique-index-refuses-assignment {
 @sqlstate 23505
 expect error {
 }
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 # The row enters a partial index when the value that the trigger sets meets
 # the condition of the index. An expression index reads that value too.
 @setup test_assign
+@compat-gap "syntax:create-index"
 test upsert-partial-index-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE INDEX t_c_pos ON t (c) WHERE c > 0;
@@ -610,6 +616,10 @@ test upsert-partial-index-reads-assignment {
 expect {
     1|y|5
     1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
 }
 
 @setup test_assign

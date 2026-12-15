@@ -533,15 +533,17 @@ expect @tursopg error {
     expression indexes are not supported
 }
 
-@compat-gap "function:make_timestamptz"
+@compat-gap "syntax:create-index"
 test make-timestamptz-in-an-index-predicate {
     CREATE TABLE t (y int);
     CREATE INDEX i ON t (y) WHERE make_timestamptz(y, 1, 1, 0, 0, 0) > timestamptz '2020-01-01+00';
 }
 @sqlstate 42P17
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    partial indexes are not supported
+}
 
 @compat-gap "function:generate_series"
 test generate-series-timestamp {

@@ -96,7 +96,6 @@ test pg-indexes-lists-names-chosen-for-unnamed-indexes {
     CREATE INDEX ON t (a);
     CREATE INDEX ON t (b);
     CREATE INDEX ON t (a);
-    CREATE INDEX ON t (a) WHERE b > 0;
     CREATE INDEX ON t (a, b);
     CREATE UNIQUE INDEX ON t (a, b);
     CREATE INDEX ON t (a, a);
@@ -120,7 +119,6 @@ expect {
     t|t_a_b_idx1
     t|t_a_idx
     t|t_a_idx1
-    t|t_a_idx2
     t|t_b_idx
     u|u_b_idx2
     w|w_abcdefghijabcdefghijabcdefghijabcdefghij_klmnopqrstklmno_idx1
@@ -1408,15 +1406,14 @@ expect @tursopg {
 test pg-indexes-lists-index-definitions {
     CREATE TABLE items (id INT, name TEXT, price INT);
     CREATE INDEX items_name_idx ON items (name);
-    CREATE UNIQUE INDEX items_price_idx ON items (price) WHERE price > 0;
+    CREATE UNIQUE INDEX items_price_idx ON items (price);
     SELECT schemaname, tablename, indexname, tablespace,
-           replace(replace(indexdef, 'public.', ''),
-                   'WHERE (price > 0)', 'WHERE price > 0')
+           replace(indexdef, 'public.', '')
     FROM pg_catalog.pg_indexes WHERE schemaname = 'public' ORDER BY indexname;
 }
 expect {
     public|items|items_name_idx||CREATE INDEX items_name_idx ON items USING btree (name)
-    public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price) WHERE price > 0
+    public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price)
 }
 
 # pg_get_indexdef and pg_indexes print the expressions and the predicate of

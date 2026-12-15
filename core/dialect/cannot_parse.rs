@@ -608,7 +608,12 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_create_index(&self, _columns: &[ast::SortedColumn]) -> Result<()> {
+    fn check_create_index(
+        &self,
+        _columns: &[ast::SortedColumn],
+        _predicate: Option<&ast::Expr>,
+        _unique: bool,
+    ) -> Result<()> {
         Ok(())
     }
 
