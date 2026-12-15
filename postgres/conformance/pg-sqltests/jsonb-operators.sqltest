@@ -250,11 +250,6 @@ expect {
     1
 }
 
-# An index expression can use only core functions, and -> and ->> run
-# functions of the PostgreSQL frontend. Thus tursopg refuses them in an index
-# with 0A000.
-
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
 @compat-gap "syntax:create-index"
 test jsonb-text-arrow-in-index-expression {
@@ -265,9 +260,10 @@ expect {
     2
 }
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    expression indexes are not supported
+}
 
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
 @compat-gap "syntax:create-index"
 test jsonb-arrow-in-partial-index {
@@ -280,7 +276,7 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# A generation expression can use only core functions too, so tursopg refuses
+# A generation expression can use only core functions, so tursopg refuses
 # -> and ->> there with 0A000. The column reads a text column, because a
 # generated column cannot read a column of a custom type such as jsonb.
 
@@ -694,9 +690,8 @@ expect {
     1
 }
 
-# An index expression can use only core functions, so an index on @> keeps
-# the array function. A query must not read such an index.
 @setup items_with_jsonb_rows
+@compat-gap "syntax:create-index"
 test jsonb-contains-with-an-index-on-the-same-expression {
     CREATE INDEX items_fruit ON items ((data @> '{"tags":["fruit"]}'));
     SELECT id FROM items WHERE data @> '{"tags":["fruit"]}';
@@ -704,8 +699,12 @@ test jsonb-contains-with-an-index-on-the-same-expression {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
-# A generation expression can use only core functions too, so a generated
+# A generation expression can use only core functions, so a generated
 # column keeps the array function, which gives NULL for jsonb values.
 # TODO let generated columns use frontend functions
 @compat-gap "operator:jsonb @> jsonb"

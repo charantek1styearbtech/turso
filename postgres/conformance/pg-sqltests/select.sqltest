@@ -1687,15 +1687,26 @@ expect {
 }
 
 @setup like_strings
-test like-in-partial-index-and-index-expression {
+test like-in-partial-index {
     CREATE INDEX t_like_partial ON t (s) WHERE s LIKE 'a\_%';
-    CREATE INDEX t_like_expr ON t ((s NOT LIKE 'A%'));
     SELECT id FROM t WHERE s LIKE 'a\_%' ORDER BY id;
-    SELECT id FROM t WHERE s NOT LIKE 'A%' AND s LIKE '_b%' ORDER BY id;
 }
 expect {
     3
+}
+
+@setup like_strings
+@compat-gap "syntax:create-index"
+test like-in-index-expression {
+    CREATE INDEX t_like_expr ON t ((s NOT LIKE 'A%'));
+    SELECT id FROM t WHERE s NOT LIKE 'A%' AND s LIKE '_b%' ORDER BY id;
+}
+expect {
     1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 @setup like_strings
@@ -1742,6 +1753,7 @@ expect {
 }
 
 @setup like_strings
+@compat-gap "syntax:create-index"
 test ilike-in-index-expression {
     CREATE INDEX t_ilike_expr ON t ((s ILIKE 'A%'));
     SELECT id FROM t WHERE s ILIKE 'A%' AND s NOT ILIKE '_X%' ORDER BY id;
@@ -1753,6 +1765,10 @@ expect {
     5
     6
     7
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 @setup like_strings

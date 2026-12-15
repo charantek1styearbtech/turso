@@ -542,6 +542,7 @@ test regclass-does-not-read-a-no-break-space-as-white-space {
 expect error {}
 
 @setup relations
+@compat-gap "syntax:create-index"
 test regclass-in-an-index-is-printed-as-its-relation {
     CREATE TABLE p (r regclass);
     CREATE INDEX pi ON p ((r = 'p'::regclass)) WHERE r <> 't'::regclass;
@@ -550,6 +551,10 @@ test regclass-in-an-index-is-printed-as-its-relation {
 }
 expect {
     t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 test regclass-prints-the-schema-of-a-relation-named-like-a-catalog {

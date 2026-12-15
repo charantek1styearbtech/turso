@@ -908,11 +908,11 @@ expect {
     1|31|90
 }
 
-test integer-arithmetic-in-an-index-and-a-check {
-    CREATE TABLE t (i integer CHECK (i + 1 > 0));
-    CREATE INDEX t_double ON t ((i * 2));
-    INSERT INTO t VALUES (3), (4);
-    SELECT i FROM t WHERE i * 2 = 8;
+test integer-arithmetic-in-an-index-on-a-generated-column-and-a-check {
+    CREATE TABLE t (i integer CHECK (i + 1 > 0), doubled integer GENERATED ALWAYS AS (i * 2) STORED);
+    CREATE INDEX t_double ON t (doubled);
+    INSERT INTO t (i) VALUES (3), (4);
+    SELECT i FROM t WHERE doubled = 8;
 }
 expect {
     4

@@ -2095,10 +2095,7 @@ impl PostgreSQLTranslator {
             )
         };
 
-        self.translating_index.set(true);
-        let index_parts = self.translate_index_parts(idx);
-        self.translating_index.set(false);
-        let (columns, where_clause) = index_parts?;
+        let (columns, where_clause) = self.translate_index_parts(idx)?;
 
         Ok(ast::Stmt::CreateIndex {
             unique: idx.unique,
@@ -2147,7 +2144,10 @@ impl PostgreSQLTranslator {
         }
 
         let where_clause = if let Some(ref wc) = idx.where_clause {
-            Some(Box::new(self.translate_expr(wc)?))
+            self.translating_index.set(true);
+            let predicate = self.translate_expr(wc);
+            self.translating_index.set(false);
+            Some(Box::new(predicate?))
         } else {
             None
         };

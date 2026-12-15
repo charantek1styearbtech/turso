@@ -9882,6 +9882,7 @@ impl Index {
                 with_clause,
                 ..
             })) => {
+                dialect.checks().check_create_index(&columns)?;
                 let index_name = normalize_ident(schema.ident_rules(), idx_name.name.as_str());
                 let index_columns = resolve_sorted_columns(table, &columns, schema, syms, dialect)?;
                 if let Some(using) = using {

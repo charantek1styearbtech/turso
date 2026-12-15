@@ -202,13 +202,31 @@ fn typed_operator_under_an_untyped_node_runs_its_function() {
     assert_typed(&connect(), "SELECT n::int4 * 2 IS NOT NULL FROM t");
 }
 
-/// An index on `n * 2` holds the typed call of int4mul, so a WHERE term must
-/// type `n * 2` the same way to use the index.
 #[test]
-fn comparison_with_a_typed_expression_uses_its_index() {
+fn refuses_expression_indexes() {
+    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+        let conn = connect_with(mode);
+        for sql in [
+            "CREATE INDEX t_n2 ON t ((n * 2))",
+            "CREATE UNIQUE INDEX ON t (n, abs(n))",
+        ] {
+            let error = conn.execute(sql).expect_err(sql);
+            assert_eq!(error.sqlstate, "0A000", "{sql}");
+            assert_eq!(
+                error.hint.as_deref(),
+                Some("Try indexing a STORED generated column and using that column in your query.")
+            );
+        }
+    }
+}
+
+#[test]
+fn seeks_an_index_on_a_stored_generated_column() {
     let conn = connect();
-    conn.execute("CREATE INDEX t_n2 ON t ((n * 2))").unwrap();
-    let program = program(&conn, "SELECT n FROM t WHERE n * 2 = 4");
+    conn.execute("CREATE TABLE u (n int, doubled int GENERATED ALWAYS AS (n * 2) STORED)")
+        .unwrap();
+    conn.execute("CREATE INDEX ON u (doubled)").unwrap();
+    let program = program(&conn, "SELECT n FROM u WHERE doubled = 4");
     assert!(
         program.iter().any(|insn| insn.starts_with("Seek")),
         "{program:#?}"

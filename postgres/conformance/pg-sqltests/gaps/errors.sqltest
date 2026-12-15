@@ -129,6 +129,7 @@ test unique-index-duplicate {
 expect error {}
 
 # D-12: expression unique index duplicate
+@compat-gap "syntax:create-index"
 test expression-unique-index-duplicate {
     CREATE TABLE t (id int, email text);
     CREATE UNIQUE INDEX t_lower_email_idx ON t (lower(email));
@@ -137,6 +138,10 @@ test expression-unique-index-duplicate {
 }
 @sqlstate 23505
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
 # D-13: composite UNIQUE duplicate
 test composite-unique-duplicate {

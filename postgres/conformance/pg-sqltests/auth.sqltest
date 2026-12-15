@@ -834,9 +834,6 @@ expect {
     user@example.com
 }
 
-# tursopg refuses every function that a user defined in CREATE INDEX, with
-# the SQLSTATE 0A000, not 42P17. So the tursopg blocks of the next two tests
-# differ from PostgreSQL in the SQLSTATE.
 @setup auth_functions
 @compat-gap "syntax:create-index"
 test auth-uid-in-an-index-expression-errors {
@@ -849,7 +846,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    index
+    expression indexes are not supported
 }
 
 @setup auth_functions

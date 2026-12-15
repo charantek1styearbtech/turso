@@ -521,15 +521,17 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:make_timestamptz"
+@compat-gap "syntax:create-index"
 test make-timestamptz-in-an-index {
     CREATE TABLE t (y int);
     CREATE INDEX i ON t (make_timestamptz(y, 1, 1, 0, 0, 0));
 }
 @sqlstate 42P17
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
 @compat-gap "function:make_timestamptz"
 test make-timestamptz-in-an-index-predicate {
@@ -856,14 +858,17 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:date_part"
+@compat-gap "syntax:create-index"
 test date-part-of-a-timestamptz-in-an-index {
     CREATE TABLE t (tz timestamptz);
     CREATE INDEX i ON t (date_part('year', tz));
 }
 @sqlstate 42P17
 expect error {}
-expect @tursopg {}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
 test date-part-of-a-null-unit {
     SELECT date_part(NULL, date '2024-01-01') IS NULL;

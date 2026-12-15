@@ -330,6 +330,7 @@ test table-check-of-a-text-value {
 @sqlstate 42804
 expect error {argument of CHECK must be type boolean, not type text}
 
+@compat-gap "syntax:create-index"
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
@@ -340,7 +341,12 @@ test table-delete-row-with-numeric-expression-index {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
+@compat-gap "syntax:create-index"
 test table-expression-index-with-qualified-column {
     CREATE TABLE qual (a int, b int);
     CREATE INDEX qual_a_plus_one ON qual ((qual.a + 1));
@@ -351,7 +357,12 @@ test table-expression-index-with-qualified-column {
 expect {
     6
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
+@compat-gap "syntax:create-index"
 test table-index-expression-with-qualified-column-and-table-alias {
     CREATE TABLE t_qualified_index (a int, b int);
     INSERT INTO t_qualified_index VALUES (1, 1), (2, 2);
@@ -363,7 +374,12 @@ test table-index-expression-with-qualified-column-and-table-alias {
 expect {
     2|5
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
+@compat-gap "syntax:create-index"
 test table-index-expression-with-schema-qualified-column-and-table-alias {
     CREATE TABLE t_schema_index (a int, b int);
     INSERT INTO t_schema_index VALUES (1, 1), (2, 2);
@@ -375,7 +391,12 @@ test table-index-expression-with-schema-qualified-column-and-table-alias {
 expect {
     2|5
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
+@compat-gap "syntax:create-index"
 test table-index-expression-qualified-with-its-own-schema {
     CREATE SCHEMA idx_own_schema;
     CREATE TABLE idx_own_schema.t (a int, b int);
@@ -386,10 +407,12 @@ test table-index-expression-qualified-with-its-own-schema {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
 # A column qualified with another schema is not the indexed table's column.
-# PostgreSQL reports the table reference (42P01); tursopg reports the column
-# (42703), as it does on main.
 @compat-gap "syntax:create-index"
 test table-index-expression-with-other-schema-rejected {
     CREATE TABLE t_other_schema (a int, b int);
@@ -397,9 +420,9 @@ test table-index-expression-with-other-schema-rejected {
 }
 @sqlstate 42P01
 expect error {}
-@sqlstate 42703
+@sqlstate 0A000
 expect @tursopg error {
-    no such column: zz.t_other_schema.b
+    expression indexes are not supported
 }
 
 test table-numeric-column-compared-with-expression {

@@ -215,7 +215,6 @@ expect {
     t
 }
 
-# tursopg refuses the index too, with the SQLSTATE of a syntax error.
 @setup people
 @compat-gap "syntax:create-index"
 test keyword-in-an-index-expression {
@@ -224,8 +223,9 @@ test keyword-in-an-index-expression {
 @sqlstate 42P17
 expect error {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
+    expression indexes are not supported
 }
 
 test keyword-in-a-generated-column {

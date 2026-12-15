@@ -477,6 +477,7 @@ expect error {
     generation expression is not immutable
 }
 
+@compat-gap "syntax:create-index"
 test make-timestamp-in-an-index {
     CREATE TABLE t (y int);
     CREATE INDEX i ON t (make_timestamp(y, 1, 1, 0, 0, 0));
@@ -485,6 +486,10 @@ test make-timestamp-in-an-index {
 }
 expect {
     2026
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 test make-timestamp-inside-an-aggregate {

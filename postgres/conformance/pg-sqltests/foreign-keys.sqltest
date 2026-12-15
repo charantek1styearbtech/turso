@@ -364,6 +364,7 @@ test fk-references-own-column-without-unique-constraint {
 expect error {there is no unique constraint matching given keys for referenced table "t"}
 
 # GIVEN a unique index on an expression of a column WHEN a foreign key references the column THEN the index is no key for it
+@compat-gap "syntax:create-index"
 test fk-references-column-of-unique-expression-index {
     CREATE TABLE p (a int);
     CREATE UNIQUE INDEX p_a_plus_zero ON p ((a + 0));
@@ -371,6 +372,10 @@ test fk-references-column-of-unique-expression-index {
 }
 @sqlstate 42830
 expect error {there is no unique constraint matching given keys for referenced table "p"}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
+}
 
 # GIVEN a unique index that was dropped WHEN a foreign key references its column THEN the index is no key for it
 test fk-references-column-of-dropped-unique-index {

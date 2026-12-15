@@ -49,6 +49,7 @@ expect {
     42|2
 }
 
+@compat-gap "syntax:create-index"
 test an-index-on-greatest-does-not-print-the-internal-name {
     CREATE TABLE t (a int, b int);
     CREATE INDEX ti ON t (greatest(a, b));
@@ -56,4 +57,8 @@ test an-index-on-greatest-does-not-print-the-internal-name {
 }
 expect {
     t|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }

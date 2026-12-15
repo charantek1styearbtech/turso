@@ -544,12 +544,17 @@ expect {
 }
 
 @setup tv
+@compat-gap "syntax:create-index"
 test index-on-time-plus-interval {
     CREATE INDEX t_plus ON t ((t + interval '1 hour'));
     SELECT id FROM t WHERE t + interval '1 hour' > time '12:00' ORDER BY id;
 }
 expect {
     
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 @setup tv

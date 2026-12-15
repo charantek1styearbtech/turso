@@ -1149,6 +1149,28 @@ impl DialectChecks for PostgresDialect {
         )
     }
 
+    fn check_create_index(&self, columns: &[ast::SortedColumn]) -> Result<()> {
+        // FIXME(pg-catalog): SQLite stores the SQL. Rebinding it can change the
+        // key. PostgreSQL stores the analyzed tree in pg_index.indexprs.
+        // We need a stable format for our tree before we can do that.
+        if columns.iter().any(|column| {
+            !matches!(
+                column.expr.as_ref(),
+                ast::Expr::Id(_)
+                    | ast::Expr::Name(_)
+                    | ast::Expr::Qualified(..)
+                    | ast::Expr::DoublyQualified(..)
+            )
+        }) {
+            return Err(crate::error::sqlstate_error_with_hint(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "expression indexes are not supported",
+                "Try indexing a STORED generated column and using that column in your query.",
+            ));
+        }
+        Ok(())
+    }
+
     /// PostgreSQL makes an index with the default btree operator class of the
     /// type of each key column. It fails for a type that has no such class.
     fn check_index_key_type(

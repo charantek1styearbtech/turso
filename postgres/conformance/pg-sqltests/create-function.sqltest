@@ -1960,7 +1960,7 @@ expect @tursopg error {
     ORDER BY may not be used with non-aggregate ten\(\)
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-in-an-index-expression {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
     CREATE TABLE t (a int);
@@ -1972,7 +1972,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function ten is not supported in an index
+    expression indexes are not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -5960,7 +5960,7 @@ expect {
 # then the declaration IMMUTABLE decides. tursopg refuses each call of an
 # SQL function in an index and in a generated column.
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-declared-volatile-with-an-immutable-body-in-an-index {
     CREATE FUNCTION vten(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 10';
     CREATE TABLE t (a int);
@@ -5972,10 +5972,10 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function vten is not supported in an index
+    expression indexes are not supported
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-declared-immutable-with-a-volatile-body-in-an-index {
     CREATE FUNCTION ri(x int) RETURNS float8 LANGUAGE sql IMMUTABLE AS 'SELECT x * random()';
     CREATE TABLE t (a int);
@@ -5987,10 +5987,10 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function ri is not supported in an index
+    expression indexes are not supported
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-with-a-volatile-body-in-an-index-errors {
     CREATE FUNCTION r(x int) RETURNS float8 LANGUAGE sql AS 'SELECT x * random()';
     CREATE TABLE t (a int);
@@ -6002,7 +6002,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function r is not supported in an index
+    expression indexes are not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -6049,10 +6049,7 @@ expect @tursopg error {
     function r is not supported in a generated column
 }
 
-# tursopg looks for calls of SQL functions in the whole expression, also
-# inside a call of a built-in function, and also when the call names the
-# schema.
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-inside-a-call-of-a-built-in-function-in-an-index {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
     CREATE TABLE t (a int);
@@ -6064,10 +6061,10 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function ten is not supported in an index
+    expression indexes are not supported
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:create-index"
 test sql-function-with-a-schema-in-an-index {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
     CREATE TABLE t (a int);
@@ -6079,7 +6076,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function public\.ten is not supported in an index
+    expression indexes are not supported
 }
 
 @compat-gap "syntax:create-function"

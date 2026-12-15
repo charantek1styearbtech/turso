@@ -329,8 +329,8 @@ expect {
     1
 }
 
-# Core runs - on jsonb values, so an index expression can use it.
 @setup items_with_jsonb_rows
+@compat-gap "syntax:create-index"
 test jsonb-delete-in-index-expression {
     CREATE INDEX items_without_name ON items ((data - 'name'));
     UPDATE items SET data = data - 'note' WHERE id = 2;
@@ -339,6 +339,10 @@ test jsonb-delete-in-index-expression {
 expect {
     1
     2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 # A generation expression runs - on a cast to jsonb too.

@@ -613,6 +613,7 @@ expect {
 }
 
 @setup test_assign
+@compat-gap "syntax:create-index"
 test upsert-expression-index-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE INDEX t_c2 ON t ((c * 2));
@@ -625,6 +626,10 @@ test upsert-expression-index-reads-assignment {
 expect {
     1|y|7
     0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 # A stored generated column, RETURNING and a later trigger read the value

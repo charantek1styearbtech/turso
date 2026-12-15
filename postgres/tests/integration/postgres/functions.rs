@@ -637,41 +637,22 @@ fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
     assert!(pids[0] > 0, "pg_backend_pid() must be a positive pid");
 }
 
-/// `pg_get_expr` prints the expressions of an index only for the table of
-/// the index. The stored form of `indexprs` is text that a user can also
-/// write, so the relation argument must be the table that the form names.
+/// A rejected key must not leave an index or reserve its name.
 #[turso_macros::test(mvcc)]
-fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
+fn rejected_index_name_can_be_used_for_a_column_index(db: TempDatabase) {
     let conn = db.connect_limbo();
-    for sql in [
-        "CREATE TABLE t (a int, name text)",
-        "CREATE TABLE u (a int)",
-        "CREATE INDEX t_idx ON t (lower(name))",
-    ] {
-        conn.execute(sql).unwrap();
-    }
-    for (sql, expected) in [
-        (
-            "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
-             WHERE indexrelid = 't_idx'::regclass",
-            Value::build_text("lower(name)"),
-        ),
-        (
-            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
-             WHERE indexrelid = 't_idx'::regclass",
-            Value::Null,
-        ),
-        (
-            "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
-            Value::Null,
-        ),
-    ] {
-        assert_eq!(
-            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
-            vec![vec![expected]],
-            "{sql}"
-        );
-    }
+    conn.execute("CREATE TABLE t (a int, name text)").unwrap();
+    let error = conn
+        .execute("CREATE INDEX t_idx ON t (lower(name))")
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("expression indexes are not supported"));
+    conn.execute("CREATE INDEX t_idx ON t (name)").unwrap();
+    let sql =
+        "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index WHERE indexrelid = 't_idx'::regclass";
+    let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::Null]]);
 }
 
 #[turso_macros::test(mvcc)]
@@ -1092,16 +1073,34 @@ fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
     }
 }
 
-/// The PostgreSQL dialect chooses the function of `-` each time a statement
-/// is translated, also for the index expressions of the schema that a reopen
-/// reads. An index on the result of `-` stays valid through writes and the
-/// reopen.
 #[turso_macros::test]
-fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
+fn stored_generated_index_survives_writes_and_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, n int, doubled int GENERATED ALWAYS AS (n * 2) STORED)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_doubled ON items (doubled)")
+        .unwrap();
+    conn.execute("INSERT INTO items (id, n) VALUES (1, 3), (2, 4)")
+        .unwrap();
+    conn.execute("UPDATE items SET n = 5 WHERE id = 2").unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(&conn, "SELECT id FROM items WHERE doubled = 10"),
+        vec![2]
+    );
+    assert!(query_integer(&conn, "SELECT id FROM items WHERE doubled IN (6, 8)").is_empty());
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+#[turso_macros::test]
+fn test_pg_jsonb_delete_after_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
-        .unwrap();
-    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
         .unwrap();
     conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
         .unwrap();

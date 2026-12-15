@@ -234,6 +234,7 @@ expect {
     2026-01-02 00:00:00
 }
 
+@compat-gap "syntax:create-index"
 test index-expression-timestamp-plus-interval {
     CREATE TABLE t (ts timestamp);
     CREATE INDEX i ON t ((ts + interval '1 day'));
@@ -242,6 +243,10 @@ test index-expression-timestamp-plus-interval {
 }
 expect {
     2026-01-01 00:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    expression indexes are not supported
 }
 
 # tursopg refuses at compile time with 0A000 because it cannot tell which types

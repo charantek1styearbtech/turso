@@ -294,11 +294,6 @@ test jsonb-path-of-nul-escape-errors {
 @sqlstate 22P05
 expect error {}
 
-# The operators run functions of the PostgreSQL frontend. Thus tursopg
-# refuses them with 0A000 in an index expression and in a generation
-# expression, which can use only core functions.
-
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
 @compat-gap "syntax:create-index"
 test jsonb-has-key-in-index-expression {
@@ -309,9 +304,10 @@ expect {
     2
 }
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    expression indexes are not supported
+}
 
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
 @compat-gap "syntax:create-index"
 test jsonb-path-in-partial-index {
