@@ -236,6 +236,12 @@ fn analyze(
     )
 }
 
+fn observe(tree: &Analysis, s: &Snapshot, coverage: &mut Coverage) -> Observation {
+    if let Err(e) = tree.validate(s) {
+        return Observation::Invalid(e);
+    }
+    observe_validated(tree, coverage)
+}
 fn observe_validated(tree: &Analysis, coverage: &mut Coverage) -> Observation {
     for (context, items) in [
         ("target", &tree.query.targets),
@@ -444,6 +450,170 @@ fn xml_requires_feature_support() {
 
 #[test]
 #[ignore = "requires PG_DSN"]
+fn result_modifiers_and_collations() {
+    let pg = connection(LivePg::connect_from_env());
+    pg.query(r#"CREATE TEMP TABLE ty(v varchar(5) COLLATE "C", n numeric(9,2))"#)
+        .unwrap();
+    let snapshot = Snapshot::read(&pg);
+    // PREPARE exposes only the OIDs. A view also records the length,
+    // precision and collation without executing the expression.
+    for (i, sql) in [
+        "SELECT v, v::varchar, v::varchar(5), n, n::numeric FROM ty",
+        "SELECT coalesce(v,v), greatest(n,n), nullif(v,v) FROM ty",
+        "SELECT ARRAY[v], (ARRAY[v]::varchar[])[1], ARRAY(SELECT n FROM ty) AS nums FROM ty",
+        "SELECT (SELECT v) AS s, (ROW(v,n)).f2 FROM ty",
+        "SELECT min(v), array_agg(v), percentile_disc(0.5) WITHIN GROUP (ORDER BY v) FROM ty",
+        "SELECT lag(v) OVER (), first_value(n) OVER () FROM ty",
+        "SELECT v FROM ty UNION ALL SELECT v FROM ty",
+        r#"SELECT v COLLATE "POSIX" FROM ty"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let stmt = PostgreSQLTranslator::new()
+            .translate(&parse(sql).unwrap())
+            .unwrap();
+        let tree = analyze(&pg, &snapshot, &stmt).unwrap();
+        let targets = &tree.query.targets;
+        let names = (1..=targets.len())
+            .map(|n| format!("c{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = pg
+            .query(&format!(
+                "CREATE TEMP VIEW metadata{i} ({names}) AS {sql};
+                 SELECT atttypid, atttypmod, attcollation FROM pg_attribute
+                 WHERE attrelid='pg_temp.metadata{i}'::regclass AND attnum > 0 ORDER BY attnum"
+            ))
+            .unwrap();
+        assert_eq!(targets.len(), rows.len(), "{sql}");
+        for (target, row) in targets.iter().zip(rows) {
+            assert_eq!(
+                [
+                    Some(target.ty.id.0.to_string()),
+                    Some(target.ty.modifier.0.to_string()),
+                    Some(target.collation.to_string()),
+                ],
+                row.as_slice(),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn analysis_only() {
+    let mut lines = include_str!("analysis_only.cases").lines();
+    let ddl = lines.next().unwrap();
+    assert_eq!(run("analysis", ddl, lines), 0);
+
+    let pg = connection(LivePg::connect_from_env());
+    pg.query(ddl).unwrap();
+    let s = Snapshot::read(&pg);
+    let check = |sql: &str, inspect: fn(&Analysis)| {
+        let stmt = PostgreSQLTranslator::new()
+            .translate(&parse(sql).unwrap())
+            .unwrap();
+        let tree = analyze(&pg, &s, &stmt).unwrap();
+        assert_eq!(
+            observe(&tree, &s, &mut Coverage::default()),
+            reference(&pg, sql)
+        );
+        inspect(&tree);
+    };
+    check(
+        "WITH RECURSIVE x(n,k) AS (SELECT 1, 'ab'::character(2) UNION ALL SELECT n+1, 'xy'::character(2) FROM x WHERE n<3) SELECT k FROM x",
+        |tree| assert_eq!(tree.query.targets[0].ty.modifier.0, 6),
+    );
+    check(
+        "SELECT y, y::varchar, coalesce(y,y), y::varchar(5), (ARRAY[y]::varchar[])[1] FROM ty",
+        |tree| {
+            let columns = &tree.query.targets;
+            assert_eq!(columns[0].ty.modifier.0, 9);
+            assert_eq!(columns[1].ty.modifier.0, -1);
+            assert_eq!(columns[1].collation, columns[0].collation);
+            assert_eq!(columns[2].ty, columns[0].ty);
+            assert_eq!(columns[3].ty, columns[0].ty);
+            assert_eq!(columns[4].ty, columns[1].ty);
+        },
+    );
+    check(
+        "SELECT rank(1,'a') WITHIN GROUP (ORDER BY 2::bigint,y) FROM ty",
+        |tree| {
+            let rank = &tree.query.targets[0];
+            assert_eq!(rank.argument_types, [20, 1043, 20, 1043]);
+        },
+    );
+    check(
+        r#"SELECT rank('a' COLLATE "POSIX") WITHIN GROUP (ORDER BY y),
+                  mode() WITHIN GROUP (ORDER BY y) FROM ty"#,
+        |tree| {
+            let rank = &tree.query.targets[0];
+            let mode = &tree.query.targets[1];
+            assert_eq!(rank.input_collation, 0);
+            assert_ne!(rank.children[0].collation, 0);
+            assert_eq!(rank.children[0].collation, rank.children[1].collation);
+            assert_ne!(rank.children[1].collation, mode.input_collation);
+            assert_eq!(mode.input_collation, mode.children[0].collation);
+        },
+    );
+    check("SELECT (ROW(x,y)).* FROM ty", |tree| {
+        assert_eq!(tree.query.names, ["f1", "f2"]);
+        let field = &tree.query.targets[1];
+        assert_eq!(field.kind, Kind::Field(1));
+        let source = &field.children[0].children[1];
+        assert_eq!((field.ty, field.collation), (source.ty, source.collation));
+    });
+    check(
+        "SELECT count('a'), count(DISTINCT 'a'), count('a' ORDER BY 'a')",
+        |tree| {
+            // parse_agg.c collects aggargtypes after it resolves the sort keys.
+            let calls = &tree.query.targets;
+            assert_eq!(calls[0].argument_types, [705]);
+            assert_eq!(calls[1].argument_types, [25]);
+            assert_eq!(calls[2].argument_types, [25]);
+        },
+    );
+    check(
+        r#"SELECT min(y ORDER BY y COLLATE "POSIX"), min(y) FROM ty"#,
+        |tree| {
+            let [ordered, plain] = tree.query.targets.as_slice() else {
+                panic!("expected two aggregates")
+            };
+            assert_eq!(ordered.collation, plain.collation);
+            assert_eq!(ordered.input_collation, plain.input_collation);
+        },
+    );
+    check(
+        "SELECT grouping(x) FROM ty GROUP BY GROUPING SETS ((x,y),(x),())",
+        |tree| {
+            let keys = &tree.query.group_keys;
+            assert_eq!(keys.len(), 2);
+            assert_eq!(tree.query.targets[0].children, keys[..1]);
+        },
+    );
+    check(
+        "SELECT JSON_OBJECT('x' VALUE $1, 'j' VALUE j) FROM ty",
+        |tree| {
+            let json = &tree.query.targets[0];
+            assert_eq!(json.argument_types, [705, 25, 705, 3802]);
+            assert_eq!(json.ty.id.0, 3802);
+        },
+    );
+    check(
+        "SELECT x FROM ty TABLESAMPLE SYSTEM($1) REPEATABLE ($2)",
+        |tree| {
+            let sample = &tree.query.clauses[0];
+            assert!(matches!(sample.kind, Kind::TableSample { .. }));
+            assert_eq!(sample.argument_types, [700, 701]);
+            assert_eq!(sample.children[1].kind, Kind::Parameter(2));
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
 fn expanded_regressions() {
     let mut lines = include_str!("expanded.cases").lines();
     assert_eq!(run("expanded", lines.next().unwrap(), lines), 0);
@@ -627,6 +797,101 @@ fn assignments() {
             cases.into_iter()
         ),
         0
+    );
+}
+
+#[test]
+#[ignore = "requires PG_DSN"]
+fn typed_children_without_execution() {
+    let pg = connection(LivePg::connect_from_env());
+    pg.query(
+        r#"CREATE TEMP TABLE ty (v varchar(5) COLLATE "C", i int);
+        CREATE FUNCTION pg_temp.f(x integer, y integer DEFAULT 0) RETURNS bigint
+          LANGUAGE SQL AS 'SELECT 1::bigint / 0';
+        CREATE FUNCTION pg_temp.f(x text) RETURNS text
+          LANGUAGE SQL AS 'SELECT x';
+        CREATE TEMP VIEW observed AS
+          SELECT v, coalesce(v,v) AS c, CASE WHEN true THEN v ELSE v END AS k,
+                 nullif(v,v) AS n, ARRAY[v,v] AS a FROM ty"#,
+    )
+    .unwrap();
+    let s = Snapshot::read(&pg);
+    let sql="SELECT 'a', NULL, pg_typeof('a'), pg_typeof(NULL), pg_temp.f(1),
+          pg_temp.f('x'), array_append(ARRAY[i],2::bigint), (i+1)::bigint IS NULL,
+          $1+i, v, coalesce(v,v), CASE WHEN true THEN v ELSE v END, nullif(v,v), ARRAY[v,v] FROM ty";
+    let stmt = PostgreSQLTranslator::new()
+        .translate(&parse(sql).unwrap())
+        .unwrap();
+    let mut tree = analyze(&pg, &s, &stmt).unwrap();
+    let expected = reference(&pg, sql);
+    assert_eq!(observe(&tree, &s, &mut Coverage::default()), expected);
+    let t = &tree.query.targets;
+    assert_eq!((t[0].ty.id.0, t[1].ty.id.0), (25, 25));
+    let args = pg
+        .query("SELECT pg_typeof('a')::oid, pg_typeof(NULL)::oid")
+        .unwrap();
+    for (call, oid) in t[2..4].iter().zip(&args[0]) {
+        assert_eq!(call.children[0].ty.id.0.to_string(), *oid.as_ref().unwrap());
+        assert_eq!(call.argument_types, [705]);
+    }
+    assert_ne!(t[4].kind, t[5].kind);
+    assert!(
+        matches!(t[4].kind,Kind::Function{oid,..} if s.pg_proc("f").iter().any(|p|p.oid==i64::from(oid) && p.default_count==1))
+    );
+    assert_eq!(t[6].argument_types, [1016, 20]);
+    assert_eq!(t[6].children[0].children[0].ty.id.0, 1007);
+    assert_eq!(tree.parameters, [23]);
+    assert!(matches!(
+        t[7].children[0].children[0].kind,
+        Kind::Operator { oid: 551, .. }
+    ));
+    let attrs = pg
+        .query(
+            "SELECT atttypid,atttypmod,attcollation FROM pg_attribute
+          WHERE attrelid='observed'::regclass AND attnum>0 ORDER BY attnum",
+        )
+        .unwrap();
+    assert_eq!(attrs.len(), t[9..].len());
+    for (node, row) in t[9..].iter().zip(attrs) {
+        assert_eq!(
+            vec![
+                Some(node.ty.id.0.to_string()),
+                Some(node.ty.modifier.0.to_string()),
+                Some(node.collation.to_string())
+            ],
+            row,
+            "{node:?}"
+        );
+    }
+    // A plausible result OID is still invalid for the selected function.
+    let original = tree.query.targets[4].ty;
+    tree.query.targets[4].ty.id.0 = 25;
+    assert!(tree.validate(&s).is_err());
+    tree.query.targets[4].ty = original;
+    // Keep the correct boolean parent and replace a child with a valid
+    // but incorrect type. A result-only comparison would accept this.
+    tree.query.targets[7].children[0].ty.id.0 = 25;
+    let corrupted = observe(&tree, &s, &mut Coverage::default());
+    assert!(matches!(corrupted, Observation::Invalid(_)));
+    assert_eq!(compare(&expected, &corrupted), Verdict::Mismatch);
+    let sql = "SELECT $1, $2";
+    let stmt = PostgreSQLTranslator::new()
+        .translate(&parse(sql).unwrap())
+        .unwrap();
+    let declared = turso_pg::analyze(
+        s.connection().inner(),
+        &stmt,
+        &s,
+        Inputs {
+            read_literal: Some(&|oid, text: &str| s.read_literal(&pg, oid, text)),
+            parameters: &[20, 16],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        observe(&declared, &s, &mut Coverage::default()),
+        Observation::Types(vec![20, 16], vec![20, 16])
     );
 }
 
