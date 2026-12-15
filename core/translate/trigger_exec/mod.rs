@@ -2,7 +2,7 @@
 //!
 //! A statement asks [TriggerFactory::of] for the triggers that it fires at
 //! one time, BEFORE or AFTER. The factory compiles the body of each trigger
-//! the first time that the statement needs it, with a [TriggerBodyBuilder],
+//! the first time that the statement needs it, with a [TriggerBody],
 //! and gives back the same body after that. The statement compiles the WHEN
 //! condition of each trigger itself, and calls the body with
 //! [emit_trigger_call]. When a body does not compile, the statement gets the
@@ -39,7 +39,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 mod builder;
-use builder::{CompiledTriggerBody, TriggerBodyBuilder};
+use builder::CompiledTriggerBody;
+pub use builder::TriggerBody;
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
@@ -242,34 +243,27 @@ fn compile_body(
     depth: usize,
 ) -> Result<CompiledTriggerBody> {
     let settings = resolver.trigger_bodies.settings();
-    let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
-    compile_trigger_commands(
-        &key.trigger,
-        &mut builder,
-        resolver.catalog.dialect.as_ref(),
-    )?;
-    builder.build()
+    let mut body = TriggerBody::new(resolver, &settings, key, table, depth)?;
+    compile_trigger_commands(&key.trigger, &mut body, resolver.catalog.dialect.as_ref())?;
+    body.build()
 }
 
-/// Writes the commands of `trigger` into `builder`, in their order. A
-/// command that is the assignment marker of `dialect` assigns to NEW (see
+/// Writes the commands of `trigger` into `body`, in their order. A command
+/// that is the assignment marker of `dialect` assigns to NEW (see
 /// [trigger_assignment]). Each other command is a statement of the body.
 fn compile_trigger_commands(
     trigger: &Trigger,
-    builder: &mut TriggerBodyBuilder,
+    body: &mut TriggerBody,
     dialect: &dyn Dialect,
 ) -> Result<()> {
     for command in &trigger.commands {
         if let Some((column, value)) = trigger_assignment(command, dialect) {
-            builder.append_new_row_assignment(&column, value.clone())?;
+            body.append_new_row_assignment(&column, value.clone())?;
             continue;
         }
-        let statement = trigger_cmd_to_stmt(
-            command,
-            builder.conflict_override(),
-            builder.trigger_database(),
-        );
-        builder.append_statement(statement)?;
+        let statement =
+            trigger_cmd_to_stmt(command, body.conflict_override(), body.trigger_database());
+        body.append_statement(statement)?;
     }
     Ok(())
 }
@@ -278,7 +272,7 @@ fn compile_trigger_commands(
 /// The statement takes `conflict_override` in place of its own conflict
 /// resolution, if it is set, and an unqualified table is in `database`, the
 /// attached database of the trigger. NEW and OLD stay as they are:
-/// [TriggerBodyBuilder::append_statement] rewrites them.
+/// [TriggerBody::append_statement] rewrites them.
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see

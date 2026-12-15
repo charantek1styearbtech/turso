@@ -3,13 +3,14 @@
 //! Core runs each trigger that fires as a subprogram of the statement that
 //! fires it. The subprogram reads the columns of the NEW and OLD rows that it
 //! needs as parameters, and it can write a column of NEW back into the
-//! statement. [TriggerBodyBuilder] writes the body of this subprogram. Core
-//! keeps everything around the body: the selection of the triggers that
-//! fire, their order, the WHEN condition and the call.
+//! statement. [TriggerBody] writes the body of this subprogram. Its public
+//! operations write the commands of the trigger into the body. Core starts
+//! and ends the body, and keeps everything around it: the selection of the
+//! triggers that fire, their order, the WHEN condition and the call.
 //!
-//! Each operation of [TriggerBodyBuilder] adds code to the body. Its name and
-//! its comment say what the code does, not which statement of a trigger
-//! language uses it. An operation comes only with the change that needs it.
+//! Each operation of [TriggerBody] adds code to the body. Its name and its
+//! comment say what the code does, not which statement of a trigger language
+//! uses it. An operation comes only with the change that needs it.
 
 use std::num::NonZero;
 
@@ -34,10 +35,10 @@ use crate::{bail_parse_error, Connection, QueryMode, Result};
 
 use super::{assigned_column, BodyKey, BodySettings, TriggerRow};
 
-/// Writes the body of one trigger into a subprogram. Each `append_` call adds
-/// code after the code that is already there, so the order of the calls is
-/// the order in which the body runs.
-pub(super) struct TriggerBodyBuilder<'a> {
+/// The body of a trigger, which the commands of the trigger write. Each
+/// `append_` call adds code after the code that is already there, so the
+/// order of the calls is the order in which the body runs.
+pub struct TriggerBody<'a> {
     /// The program of the body.
     program: DynBox<ProgramBuilder>,
     /// Compiles the statements of the body: a fork of the resolver of the
@@ -64,7 +65,7 @@ pub(super) struct TriggerBodyBuilder<'a> {
     may_abort: bool,
 }
 
-impl<'a> TriggerBodyBuilder<'a> {
+impl<'a> TriggerBody<'a> {
     /// Starts the body of `key`, the trigger on `table` that a statement
     /// fires, with the `settings` of the program of the statement. `depth`
     /// is the nesting level of the body.
@@ -155,8 +156,9 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// `NEW.c` and `OLD.c` in any part of it read the columns of the rows of
     /// the trigger. Rows that it returns are discarded. After a statement that
     /// changes rows, the body resets the count of changed rows, so that the
-    /// firing statement does not count them.
-    pub(super) fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
+    /// firing statement does not count them. Fails for a statement other than
+    /// INSERT, UPDATE, DELETE and SELECT.
+    pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
         let changes_rows = self.prepare_statement(&mut statement)?;
         // The translation of an INSERT, UPDATE or DELETE sets the flag from
         // its own analysis, or keeps this conservative value. A SELECT does
@@ -179,13 +181,22 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
-    /// Rewrites NEW and OLD in `statement`. Returns whether the statement
-    /// changes rows.
+    /// Refuses a statement that a trigger body cannot run, and rewrites NEW
+    /// and OLD in `statement`. Returns whether the statement changes rows.
     fn prepare_statement(&mut self, statement: &mut ast::Stmt) -> Result<bool> {
-        let changes_rows = matches!(
-            statement,
-            ast::Stmt::Insert { .. } | ast::Stmt::Update(_) | ast::Stmt::Delete { .. }
-        );
+        // The grammar of SQLite allows only these statements in a trigger.
+        // A statement from other code can be of any kind, and most kinds
+        // cannot run inside the statement that fires the trigger: BEGIN
+        // starts a transaction, VACUUM fails while a read lock is held, and
+        // DROP TRIGGER drops the trigger that runs. A new kind of statement
+        // is refused until it is allowed here.
+        let changes_rows = match statement {
+            ast::Stmt::Insert { .. } | ast::Stmt::Update(_) | ast::Stmt::Delete { .. } => true,
+            ast::Stmt::Select(_) => false,
+            _ => bail_parse_error!(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+        };
         visit_stmt_mut(statement, &mut self.row_references())?;
         Ok(changes_rows)
     }
@@ -201,7 +212,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         bans = ["Insn::SetParam { $$$ }"],
         scope = ["core/translate/**/*.rs"],
     )]
-    pub(super) fn append_new_row_assignment(
+    pub fn append_new_row_assignment(
         &mut self,
         column: &ast::Name,
         mut value: ast::Expr,
@@ -310,13 +321,13 @@ impl<'a> TriggerBodyBuilder<'a> {
 
     /// The conflict resolution that the statements of the body take in place
     /// of their own, if any. An UPSERT that updates a row sets it.
-    pub(super) fn conflict_override(&self) -> Option<ast::ResolveType> {
+    pub fn conflict_override(&self) -> Option<ast::ResolveType> {
         self.conflict_override
     }
 
     /// The attached database of the trigger, or None for a trigger in the
     /// main or the temp database.
-    pub(super) fn trigger_database(&self) -> Option<&ast::Name> {
+    pub fn trigger_database(&self) -> Option<&ast::Name> {
         self.database.as_ref()
     }
 
@@ -344,7 +355,7 @@ impl<'a> TriggerBodyBuilder<'a> {
 }
 
 /// A compiled trigger body, the columns of NEW and OLD that it reads, and the
-/// columns of NEW that it assigns. Only [TriggerBodyBuilder::build] makes one.
+/// columns of NEW that it assigns. Only [TriggerBody::build] makes one.
 pub(super) struct CompiledTriggerBody {
     subprogram: BuiltSubprogram,
     /// The columns of NEW and OLD that the body reads: its inputs.
