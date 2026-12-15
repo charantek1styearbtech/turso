@@ -35,9 +35,10 @@ use crate::{bail_parse_error, Connection, QueryMode, Result};
 
 use super::{assigned_column, BodyKey, BodySettings, TriggerRow};
 
-/// The body of a trigger, which the commands of the trigger write. Each
-/// `append_` call adds code after the code that is already there, so the
-/// order of the calls is the order in which the body runs.
+/// The body of a trigger, which the dialect of the trigger writes (see
+/// [crate::Dialect::compile_trigger_body]). Each `append_` call adds code
+/// after the code that is already there, so the order of the calls is the
+/// order in which the body runs.
 pub struct TriggerBody<'a> {
     /// The program of the body.
     program: DynBox<ProgramBuilder>,
