@@ -29,7 +29,7 @@ use crate::translate::select::translate_select;
 use crate::translate::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
-use crate::util::{normalize_ident, visit_expr_with_subqueries_mut, visit_stmt_mut};
+use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::PreparedProgram;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
@@ -422,14 +422,14 @@ impl BodyInputs {
         column_types: &[Option<Box<ast::Type>>],
     ) -> Result<()> {
         if let Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) = e {
-            let ns = normalize_ident(table.name.rules(), ns.as_str());
-            let col = normalize_ident(table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
+            // The lookups compare the names by the rules of the dialect, and
+            // an error names them as the statement writes them, as in SQLite.
+            let (ns, col) = (ns.as_str(), col.as_str());
+            if let Some(row) = TriggerRow::from_qualifier(ns) {
                 if !self.has_row(row) {
                     return Err(row.not_available_error());
                 }
-                if let Some((idx, col_def)) = table.get_column(&col) {
+                if let Some((idx, col_def)) = table.get_column(col) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
                     *e = parameter_from_index(
@@ -440,7 +440,7 @@ impl BodyInputs {
                 }
                 if ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(table.name.rules(), s, &col))
+                    .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
                 {
                     *e = parameter_from_index(self.param(row, None), None);
                     return Ok(());
