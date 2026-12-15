@@ -462,3 +462,28 @@ fn preparation_checks_cannot_change_the_next_translation() {
             .unwrap();
     }
 }
+
+#[test]
+fn a_set_returning_target_stays_in_the_select_list_until_preparation() {
+    let translator = PostgreSQLTranslator::new();
+    let raw = crate::parse("SELECT pg_partition_ancestors('t') AS parent").unwrap();
+    let from_and_columns = |stmt| {
+        let ast::Stmt::Select(query) = stmt else {
+            panic!()
+        };
+        let ast::OneSelect::Select { columns, from, .. } = query.body.select else {
+            panic!()
+        };
+        (from, columns)
+    };
+    let (from, columns) = from_and_columns(translator.translate(&raw).unwrap());
+    assert!(from.is_none());
+    assert!(
+        matches!(&columns[0],ast::ResultColumn::Expr(e,_) if matches!(**e,ast::Expr::FunctionCall{..}))
+    );
+    let (from, columns) = from_and_columns(translator.prepare(&raw).unwrap());
+    assert!(from.is_some());
+    assert!(
+        matches!(&columns[0],ast::ResultColumn::Expr(e,Some(alias)) if matches!(**e,ast::Expr::Qualified(..)) && alias.name().as_str()=="parent")
+    );
+}

@@ -165,6 +165,7 @@ impl PostgreSQLTranslator {
                     if let Some(from) = from {
                         self.lower_from(from)?;
                     }
+                    self.lower_set_returning_target(columns, from)?;
                     self.lower_columns(columns)?;
                     if let Some(distinct) = distinctness {
                         for key in distinct.exprs_mut() {
@@ -205,6 +206,70 @@ impl PostgreSQLTranslator {
         if let Some(limit) = &mut select.limit {
             self.lower_expr(&mut limit.expr)?;
             self.lower_optional(&mut limit.offset)?;
+        }
+        Ok(())
+    }
+
+    // The engine runs a set-returning target as a lateral FROM item.
+    // Keep the alias assigned by translate_target_list on the projection.
+    fn lower_set_returning_target(
+        &self,
+        columns: &mut [ast::ResultColumn],
+        from: &mut Option<ast::FromClause>,
+    ) -> Result<()> {
+        for column in columns {
+            let ast::ResultColumn::Expr(expr, _) = column else {
+                continue;
+            };
+            let Expr::FunctionCall {
+                name,
+                args,
+                schema_expr,
+                ..
+            } = expr.as_mut()
+            else {
+                continue;
+            };
+            if !matches!(
+                schema_expr.syntax.as_deref(),
+                Some(ast::CallSyntax::Function { .. })
+            ) {
+                continue;
+            }
+            let Some(function) = self.set_returning_function(name.as_str(), args.len())? else {
+                continue;
+            };
+            let id = exact_name(super::SELECT_LIST_FUNCTION);
+            let alias = ast::As::TableColumns {
+                name: Box::new(id.clone()),
+                columns: vec![id.clone()],
+            };
+            let range = super::RangeFunction {
+                alias: Some(&alias),
+                ordinality: false,
+            };
+            for arg in &mut *args {
+                self.lower_expr(arg)?;
+            }
+            let table = Box::new(self.translate_set_returning_function(
+                function,
+                &range,
+                std::mem::take(args),
+            )?);
+            match from {
+                Some(from) => from.joins.push(ast::JoinedSelectTable {
+                    operator: ast::JoinOperator::Comma,
+                    table,
+                    constraint: None,
+                }),
+                None => {
+                    *from = Some(ast::FromClause {
+                        select: table,
+                        joins: vec![],
+                    })
+                }
+            }
+            **expr = Expr::Qualified(id.clone(), id);
         }
         Ok(())
     }
@@ -377,6 +442,16 @@ impl PostgreSQLTranslator {
         };
         *call = match *syntax {
             Function { .. } => {
+                if self
+                    .set_returning_function(name.as_str(), args.len())?
+                    .is_some()
+                {
+                    return Err(ParseError::not_supported(format!(
+                        "the set-returning function {} in this place",
+                        name.as_str()
+                    ))
+                    .with_hint("Call the function in FROM."));
+                }
                 lower_arguments(name.as_str(), args);
                 return Ok(());
             }
