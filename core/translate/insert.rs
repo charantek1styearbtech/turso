@@ -658,14 +658,7 @@ pub fn translate_insert(
         )?;
         // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
         let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
-        fire_triggers(
-            program,
-            resolver,
-            &firing,
-            &before_triggers,
-            &row,
-            connection,
-        )?;
+        fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
     }
 
     // The inserted values are the user's values until ENCODE runs below.
@@ -1066,14 +1059,7 @@ pub fn translate_insert(
         // Use a label that falls through to the next instruction after the trigger loop.
         let after_trigger_done = program.allocate_label();
         let row_after = FiringRow::new(Some(new_registers_after), None, after_trigger_done);
-        fire_triggers(
-            program,
-            resolver,
-            &firing,
-            &after_triggers,
-            &row_after,
-            connection,
-        )?;
+        fire_triggers(program, resolver, &firing, &after_triggers, &row_after)?;
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 

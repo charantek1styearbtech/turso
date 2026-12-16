@@ -778,14 +778,7 @@ pub fn emit_upsert(
             let firing = firing
                 .as_ref()
                 .expect("a B-tree table has a firing statement");
-            fire_triggers(
-                program,
-                resolver,
-                firing,
-                &before_update_triggers,
-                &row,
-                connection,
-            )?;
+            fire_triggers(program, resolver, firing, &before_update_triggers, &row)?;
 
             // BEFORE UPDATE triggers may have altered the btree, need to re-seek
             program.emit_insn(Insn::NotExists {
@@ -1556,14 +1549,7 @@ pub fn emit_upsert(
                 Some(old_regs),
                 after_trigger_done,
             );
-            fire_triggers(
-                program,
-                resolver,
-                firing,
-                &after_triggers,
-                &row_after,
-                connection,
-            )?;
+            fire_triggers(program, resolver, firing, &after_triggers, &row_after)?;
             program.preassign_label_to_next_insn(after_trigger_done);
         }
     }
